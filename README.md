@@ -1,0 +1,41 @@
+# Dispatcharr Connection History
+
+A small Docker service that receives Dispatcharr client connect/disconnect webhooks, stores the original JSON and a searchable session history in SQLite, and provides a browser-based history view.
+
+## Configure the webhook target
+
+The receiver listens at:
+
+```text
+http://connection-history:8080/webhooks/dispatcharr
+```
+
+Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `dispatcharr_default`; set `DISPATCHARR_NETWORK` if your Compose project uses a different network name.
+
+The browser interface is available at `http://<docker-host>:8080/`.
+
+## Start it
+
+From this directory:
+
+```sh
+docker compose up -d --build
+```
+
+Find the correct network name with `docker network ls`. You can set it in a `.env` file alongside the Compose file:
+
+```text
+DISPATCHARR_NETWORK=your_dispatcharr_network
+```
+
+If a webhook editor supports custom headers, protect the endpoint by setting a long random `WEBHOOK_TOKEN` in `.env`, then configure the header `Authorization: Bearer <same-token>` on both webhooks. Leave it unset if Dispatcharr cannot send custom headers and the service is only reachable on a trusted Docker network.
+
+## How session matching works
+
+Connects open a session. A disconnect closes the newest open session with the same username and user agent. This assumes each device has a unique, stable user agent, as described. If a disconnect has no matching open session, the raw event is still kept and marked as unmatched. Every webhook body is retained in the database for later inspection. Timestamps are receiver arrival times in UTC because the payload templates do not include event timestamps.
+
+The history page supports substring filters for username, user agent, channel, stream, provider, and IP, plus active/ended status. It refreshes every 30 seconds. The JSON API is available at `/api/connections` with the same filters.
+
+## Payload expectations
+
+The service accepts `client_connect` and `client_disconnect` events, with fields `username`, `user_agent`, `client_ip`, `channel`, `stream`, `provider`, `profile`, and `client_id`. Unknown optional fields remain preserved in the raw JSON. `client_id` is saved for event inspection but is not used to match sessions.

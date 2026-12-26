@@ -12,7 +12,7 @@ http://connection-history:8080/webhooks/dispatcharr
 
 Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `proxy`; set `DISPATCHARR_NETWORK` if your network uses a different name.
 
-The browser interface is available at `http://<docker-host>:8080/`.
+The browser interface is available at `http://<docker-host>:8081/` by default. If host port 8081 is already in use, set `HOST_PORT` to another unused port in Portainer's stack environment variables.
 
 ## Start it
 

@@ -10,7 +10,7 @@ The receiver listens at:
 http://connection-history:8080/webhooks/dispatcharr
 ```
 
-Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `dispatcharr_default`; set `DISPATCHARR_NETWORK` if your Compose project uses a different network name.
+Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `proxy`; set `DISPATCHARR_NETWORK` if your network uses a different name.
 
 The browser interface is available at `http://<docker-host>:8080/`.
 
@@ -22,7 +22,7 @@ From this directory:
 docker compose up -d --build
 ```
 
-Find the correct network name with `docker network ls`. You can set it in a `.env` file alongside the Compose file:
+The stack connects to the external Docker network named `proxy`. If your network uses a different name, set it in a `.env` file alongside the Compose file:
 
 ```text
 DISPATCHARR_NETWORK=your_dispatcharr_network

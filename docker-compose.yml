@@ -9,7 +9,7 @@ services:
       # Set a long random value to require Authorization: Bearer <token>.
       WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
     ports:
-      - "8080:8080"
+      - "${HOST_PORT:-8081}:8080"
     volumes:
       - connection-history-data:/data
     networks:

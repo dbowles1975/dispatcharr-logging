@@ -16,11 +16,16 @@ The browser interface is available at `http://<docker-host>:8080/`.
 
 ## Start it
 
-From this directory:
+The GitHub Actions workflow builds and publishes `ghcr.io/dbowles1975/dispatcharr-logging:latest` on each push to `main`, and a version tag when a `v*` tag is pushed. The image is linked to this public repository so Portainer can pull it without registry credentials.
 
-```sh
-docker compose up -d --build
+In Portainer, add a stack from the public Git repository:
+
+```text
+Repository URL: https://github.com/dbowles1975/dispatcharr-logging
+Compose path: docker-compose.yml
 ```
+
+The stack uses the `latest` image tag. When updating the stack in Portainer, enable its option to always pull the latest image, or use **Pull and redeploy** after a new image has been published.
 
 The stack connects to the external Docker network named `proxy`. If your network uses a different name, set it in a `.env` file alongside the Compose file:
 

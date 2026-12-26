@@ -1,4 +1,4 @@
-# Dispatcharr Connection History
+# Sessionarr
 
 A small Docker service that receives Dispatcharr client connect/disconnect webhooks, stores the original JSON and a searchable session history in SQLite, and provides a browser-based history view.
 
@@ -12,7 +12,7 @@ http://connection-history:8080/webhooks/dispatcharr
 
 Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `proxy`; set `DISPATCHARR_NETWORK` if your network uses a different name.
 
-The browser interface is available through Traefik at the hostname configured with `APP_HOST` (default `dispatcharr-logging.local`). The container listens on port 8080. The optional host port mapping defaults to 8484 for direct LAN access.
+The browser interface is available through Traefik at the hostname configured with `APP_HOST` (default `sessionarr.local`). The container listens on port 8080. The optional host port mapping defaults to 8484 for direct LAN access.
 
 ## Traefik and Homepage
 
@@ -24,12 +24,12 @@ TRAEFIK_ENTRYPOINTS=websecure
 DISPATCHARR_NETWORK=proxy
 ```
 
-The default router uses HTTPS (`websecure`) and TLS. If your Traefik uses a different entrypoint, change `TRAEFIK_ENTRYPOINTS`. Configure DNS or a local hosts entry for `APP_HOST` to point at Traefik. If your Traefik instance requires an explicit certificate resolver, add a `traefik.http.routers.dispatcharr-logging.tls.certresolver=<resolver-name>` label to the service.
+The default router uses HTTPS (`websecure`) and TLS. If your Traefik uses a different entrypoint, change `TRAEFIK_ENTRYPOINTS`. Configure DNS or a local hosts entry for `APP_HOST` to point at Traefik. If your Traefik instance requires an explicit certificate resolver, add a `traefik.http.routers.sessionarr.tls.certresolver=<resolver-name>` label to the service.
 
 The Homepage icon is served at `https://<APP_HOST>/icon.svg` (also available at `/favicon.svg`). In Homepage, use the URL as the service icon, for example:
 
 ```yaml
-- Dispatcharr:
+- Sessionarr:
     - Connection History:
         href: https://connections.example.lan
         icon: https://connections.example.lan/icon.svg
@@ -54,12 +54,12 @@ The Homepage icon is served at `https://<APP_HOST>/icon.svg` (also available at 
 
 ## Start it
 
-The GitHub Actions workflow builds and publishes `ghcr.io/dbowles1975/dispatcharr-logging:latest` on each push to `main`, and a version tag when a `v*` tag is pushed. The image is linked to this public repository so Portainer can pull it without registry credentials.
+The GitHub Actions workflow builds and publishes `ghcr.io/dbowles1975/sessionarr:latest` on each push to `main`, and a version tag when a `v*` tag is pushed. The image is linked to this public repository so Portainer can pull it without registry credentials.
 
 In Portainer, add a stack from the public Git repository:
 
 ```text
-Repository URL: https://github.com/dbowles1975/dispatcharr-logging
+Repository URL: https://github.com/dbowles1975/sessionarr
 Compose path: docker-compose.yml
 ```
 

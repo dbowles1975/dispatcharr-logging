@@ -12,7 +12,7 @@ http://connection-history:8080/webhooks/dispatcharr
 
 Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `proxy`; set `DISPATCHARR_NETWORK` if your network uses a different name.
 
-The browser interface is available through Traefik at the hostname configured with `APP_HOST` (default `dispatcharr-logging.local`). The container listens on port 8080. The optional host port mapping defaults to 8081 for direct LAN access.
+The browser interface is available through Traefik at the hostname configured with `APP_HOST` (default `dispatcharr-logging.local`). The container listens on port 8080. The optional host port mapping defaults to 8484 for direct LAN access.
 
 ## Traefik and Homepage
 
@@ -33,6 +33,23 @@ The Homepage icon is served at `https://<APP_HOST>/icon.svg` (also available at 
     - Connection History:
         href: https://connections.example.lan
         icon: https://connections.example.lan/icon.svg
+        widget:
+          type: customapi
+          url: http://connection-history:8080/api/stats
+          refreshInterval: 60000
+          mappings:
+            - field: active_streams
+              label: Active
+              format: number
+            - field: streams_today
+              label: Today
+              format: number
+            - field: streams_this_week
+              label: This week
+              format: number
+            - field: streams_this_month
+              label: This month
+              format: number
 ```
 
 ## Start it
@@ -60,7 +77,7 @@ If a webhook editor supports custom headers, protect the endpoint by setting a l
 
 Connects open a session. A disconnect closes the newest open session with the same username and user agent. This assumes each device has a unique, stable user agent, as described. If a disconnect has no matching open session, the raw event is still kept and marked as unmatched. Every webhook body is retained in the database for later inspection. Timestamps are receiver arrival times in UTC because the payload templates do not include event timestamps.
 
-The history page supports substring filters for username, user agent, channel, stream, provider, and IP, plus active/ended status. It refreshes every 30 seconds. The JSON API is available at `/api/connections` with the same filters.
+The history page supports substring filters for username, user agent, channel, stream, provider, and IP, plus active/ended status. It refreshes every 30 seconds. The JSON API is available at `/api/connections` with the same filters. Summary counts for active streams and sessions started today, this week, and this month are available at `/api/stats`; calendar periods use UTC.
 
 ## Payload expectations
 

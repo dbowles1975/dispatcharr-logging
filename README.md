@@ -12,7 +12,28 @@ http://connection-history:8080/webhooks/dispatcharr
 
 Both the connect and disconnect webhook should POST their JSON to this same path. In the supplied Compose file, `connection-history` must be on the same Docker network as Dispatcharr. The network name defaults to `proxy`; set `DISPATCHARR_NETWORK` if your network uses a different name.
 
-The browser interface is available at `http://<docker-host>:8081/` by default. If host port 8081 is already in use, set `HOST_PORT` to another unused port in Portainer's stack environment variables.
+The browser interface is available through Traefik at the hostname configured with `APP_HOST` (default `dispatcharr-logging.local`). The container listens on port 8080. The optional host port mapping defaults to 8081 for direct LAN access.
+
+## Traefik and Homepage
+
+The Compose file enables Traefik routing on the `proxy` network. Set these Portainer stack environment variables to match your Traefik setup:
+
+```text
+APP_HOST=connections.example.lan
+TRAEFIK_ENTRYPOINTS=websecure
+DISPATCHARR_NETWORK=proxy
+```
+
+The default router uses HTTPS (`websecure`) and TLS. If your Traefik uses a different entrypoint, change `TRAEFIK_ENTRYPOINTS`. Configure DNS or a local hosts entry for `APP_HOST` to point at Traefik. If your Traefik instance requires an explicit certificate resolver, add a `traefik.http.routers.dispatcharr-logging.tls.certresolver=<resolver-name>` label to the service.
+
+The Homepage icon is served at `https://<APP_HOST>/icon.svg` (also available at `/favicon.svg`). In Homepage, use the URL as the service icon, for example:
+
+```yaml
+- Dispatcharr:
+    - Connection History:
+        href: https://connections.example.lan
+        icon: https://connections.example.lan/icon.svg
+```
 
 ## Start it
 

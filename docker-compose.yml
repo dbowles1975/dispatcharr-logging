@@ -14,6 +14,13 @@ services:
       - connection-history-data:/data
     networks:
       - dispatcharr
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=${DISPATCHARR_NETWORK:-proxy}"
+      - "traefik.http.routers.dispatcharr-logging.rule=Host(`${APP_HOST:-dispatcharr-logging.local}`)"
+      - "traefik.http.routers.dispatcharr-logging.entrypoints=${TRAEFIK_ENTRYPOINTS:-websecure}"
+      - "traefik.http.routers.dispatcharr-logging.tls=true"
+      - "traefik.http.services.dispatcharr-logging.loadbalancer.server.port=8080"
 
 networks:
   dispatcharr:

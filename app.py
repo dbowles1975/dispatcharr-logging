@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+from datetime import timedelta
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -136,6 +137,25 @@ def read_sessions(query):
     return [dict(r) for r in rows]
 
 
+def read_stats():
+    now = datetime.now(timezone.utc)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week = today - timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    with connect_db() as db:
+        active = db.execute("SELECT COUNT(*) FROM sessions WHERE ended_at IS NULL").fetchone()[0]
+        today_count = db.execute("SELECT COUNT(*) FROM sessions WHERE started_at >= ?", (today.isoformat(timespec="seconds"),)).fetchone()[0]
+        week_count = db.execute("SELECT COUNT(*) FROM sessions WHERE started_at >= ?", (week.isoformat(timespec="seconds"),)).fetchone()[0]
+        month_count = db.execute("SELECT COUNT(*) FROM sessions WHERE started_at >= ?", (month.isoformat(timespec="seconds"),)).fetchone()[0]
+    return {
+        "active_streams": active,
+        "streams_today": today_count,
+        "streams_this_week": week_count,
+        "streams_this_month": month_count,
+        "timezone": "UTC",
+    }
+
+
 def page_html():
     return """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Dispatcharr Connection History</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
@@ -172,6 +192,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"status": "ok"})
         if parsed.path == "/api/connections":
             return self.send_json(200, read_sessions(parse_qs(parsed.query)))
+        if parsed.path == "/api/stats":
+            return self.send_json(200, read_stats())
         if parsed.path == "/":
             body = page_html().encode()
             self.send_response(200)

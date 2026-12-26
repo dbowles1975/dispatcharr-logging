@@ -1,7 +1,7 @@
 services:
   connection-history:
-    image: ghcr.io/dbowles1975/dispatcharr-logging:latest
-    container_name: dispatcharr-connection-history
+    image: ghcr.io/dbowles1975/sessionarr:latest
+    container_name: sessionarr
     restart: unless-stopped
     environment:
       PORT: "8080"
@@ -17,10 +17,10 @@ services:
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=${DISPATCHARR_NETWORK:-proxy}"
-      - "traefik.http.routers.dispatcharr-logging.rule=Host(`${APP_HOST:-dispatcharr-logging.local}`)"
-      - "traefik.http.routers.dispatcharr-logging.entrypoints=${TRAEFIK_ENTRYPOINTS:-websecure}"
-      - "traefik.http.routers.dispatcharr-logging.tls=true"
-      - "traefik.http.services.dispatcharr-logging.loadbalancer.server.port=8080"
+      - "traefik.http.routers.sessionarr.rule=Host(`${APP_HOST:-sessionarr.local}`)"
+      - "traefik.http.routers.sessionarr.entrypoints=${TRAEFIK_ENTRYPOINTS:-websecure}"
+      - "traefik.http.routers.sessionarr.tls=true"
+      - "traefik.http.services.sessionarr.loadbalancer.server.port=8080"
 
 networks:
   dispatcharr:

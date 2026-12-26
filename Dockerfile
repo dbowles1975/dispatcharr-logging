@@ -1,4 +1,5 @@
 FROM python:3.12-alpine
+LABEL org.opencontainers.image.source="https://github.com/dbowles1975/dispatcharr-logging"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PORT=8080 DB_PATH=/data/connections.db
 WORKDIR /app
 COPY app.py /app/app.py

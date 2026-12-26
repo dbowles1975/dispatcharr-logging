@@ -17,7 +17,7 @@ services:
 
 networks:
   dispatcharr:
-    name: ${DISPATCHARR_NETWORK:-dispatcharr_default}
+    name: ${DISPATCHARR_NETWORK:-proxy}
     external: true
 
 volumes:

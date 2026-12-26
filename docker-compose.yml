@@ -1,6 +1,6 @@
 services:
   connection-history:
-    build: .
+    image: ghcr.io/dbowles1975/dispatcharr-logging:latest
     container_name: dispatcharr-connection-history
     restart: unless-stopped
     environment:

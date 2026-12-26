@@ -157,10 +157,10 @@ def read_stats():
 
 
 def page_html():
-    return """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Dispatcharr Connection History</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    return """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Sessionarr</title><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root{color-scheme:dark;--bg:#0c1117;--panel:#141c25;--line:#293541;--muted:#93a4b5;--text:#edf4fa;--green:#5ce0ad;--amber:#ffd166}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,Segoe UI,sans-serif}.wrap{max-width:1500px;margin:auto;padding:32px 24px}.head{display:flex;justify-content:space-between;gap:16px;align-items:end;margin-bottom:24px}h1{font-size:28px;margin:0 0 4px}.sub{color:var(--muted)}.badge{border:1px solid var(--line);padding:8px 12px;border-radius:999px;color:var(--green)}form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;grid-template-columns:repeat(4,minmax(150px,1fr)) auto auto;gap:10px;margin-bottom:18px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;border:1px solid var(--line);background:#0e151d;color:var(--text)}button{cursor:pointer;background:#225f50;border-color:#307c68}button.secondary{background:transparent}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}table{width:100%;border-collapse:collapse;min-width:1000px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);position:sticky;top:0;background:var(--panel)}tr:last-child td{border-bottom:0}.state{color:var(--green)}.ended{color:var(--muted)}.empty{color:var(--muted);padding:28px;text-align:center}.device{font-size:12px;color:var(--muted);max-width:250px;overflow-wrap:anywhere}.foot{color:var(--muted);font-size:12px;margin-top:12px}@media(max-width:900px){form{grid-template-columns:repeat(2,minmax(120px,1fr))}.head{align-items:start;flex-direction:column}}
-</style></head><body><main class=wrap><div class=head><div><h1>Dispatcharr Connection History</h1><div class=sub>Webhook events and device sessions</div></div><div class=badge id=count>Loading…</div></div>
+</style></head><body><main class=wrap><div class=head><div><h1>Sessionarr</h1><div class=sub>Webhook events and device sessions</div></div><div class=badge id=count>Loading…</div></div>
 <form id=filters><input name=username placeholder=Username><input name=user_agent placeholder='Device / user agent'><input name=channel placeholder=Channel><input name=stream placeholder=Stream><input name=provider placeholder=Provider><input name=client_ip placeholder='Client IP'><select name=status><option value=''>All sessions</option><option value=active>Active</option><option value=ended>Ended</option></select><button>Search</button><button type=button class=secondary id=clear>Clear</button></form>
 <div class=tablewrap><table><thead><tr><th>Status</th><th>Started</th><th>Ended</th><th>Duration</th><th>User / device</th><th>Channel / stream</th><th>Provider / profile</th><th>IP</th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot>Times are recorded by the receiver in UTC. The latest 500 matching sessions are shown by default.</div></main>
 <script>
@@ -180,7 +180,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ('/favicon.svg', '/icon.svg'):
-            with open('/app/static/dispatcharr-logging.svg', 'rb') as icon:
+            with open('/app/static/sessionarr.svg', 'rb') as icon:
                 body = icon.read()
             self.send_response(200)
             self.send_header('Content-Type', 'image/svg+xml; charset=utf-8')

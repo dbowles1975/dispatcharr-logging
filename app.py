@@ -9,6 +9,13 @@ from urllib.parse import parse_qs, urlparse
 
 DB_PATH = os.environ.get("DB_PATH", "/data/connections.db")
 WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN", "")
+# Short completed connections can be buffering/reconnect noise. Never discard the raw events.
+MIN_WATCH_SECONDS = max(0, int(os.environ.get("MIN_WATCH_SECONDS", "60")))
+
+QUALIFYING_SESSION_SQL = """(
+    ended_at IS NULL
+    OR (julianday(ended_at) - julianday(started_at)) * 86400 >= ?
+)"""
 
 
 def now_iso():
@@ -126,7 +133,10 @@ def read_sessions(query):
         terms.append("ended_at IS NULL")
     elif status == "ended":
         terms.append("ended_at IS NOT NULL")
-    where = " WHERE " + " AND ".join(terms) if terms else ""
+    # Active sessions always show. Only completed short sessions are filtered.
+    terms.append(QUALIFYING_SESSION_SQL)
+    args.append(MIN_WATCH_SECONDS)
+    where = " WHERE " + " AND ".join(terms)
     limit = 500
     try:
         limit = min(1000, max(1, int(query.get("limit", ["500"])[0])))
@@ -144,15 +154,25 @@ def read_stats():
     month = today.replace(day=1)
     with connect_db() as db:
         active = db.execute("SELECT COUNT(*) FROM sessions WHERE ended_at IS NULL").fetchone()[0]
-        today_count = db.execute("SELECT COUNT(*) FROM sessions WHERE started_at >= ?", (today.isoformat(timespec="seconds"),)).fetchone()[0]
-        week_count = db.execute("SELECT COUNT(*) FROM sessions WHERE started_at >= ?", (week.isoformat(timespec="seconds"),)).fetchone()[0]
-        month_count = db.execute("SELECT COUNT(*) FROM sessions WHERE started_at >= ?", (month.isoformat(timespec="seconds"),)).fetchone()[0]
+        today_count = db.execute(
+            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {QUALIFYING_SESSION_SQL}",
+            (today.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
+        ).fetchone()[0]
+        week_count = db.execute(
+            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {QUALIFYING_SESSION_SQL}",
+            (week.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
+        ).fetchone()[0]
+        month_count = db.execute(
+            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {QUALIFYING_SESSION_SQL}",
+            (month.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
+        ).fetchone()[0]
     return {
         "active_streams": active,
         "streams_today": today_count,
         "streams_this_week": week_count,
         "streams_this_month": month_count,
         "timezone": "UTC",
+        "min_watch_seconds": MIN_WATCH_SECONDS,
     }
 
 
@@ -180,7 +200,7 @@ def page_html():
 :root{color-scheme:dark;--bg:#0c1117;--panel:#141c25;--line:#293541;--muted:#93a4b5;--text:#edf4fa;--green:#5ce0ad;--amber:#ffd166}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,Segoe UI,sans-serif}.wrap{max-width:1500px;margin:auto;padding:32px 24px}.head{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:24px}.brand{display:flex;align-items:center;gap:14px}.logo{width:52px;height:52px;object-fit:contain;flex:none}.brand-copy h1{font-size:34px;line-height:1.1;font-weight:850;letter-spacing:-.045em;margin:0 0 5px;background:linear-gradient(110deg,#edf4fa 10%,#5ce0ad 72%,#ffd166);background-clip:text;-webkit-background-clip:text;color:transparent}.sub{color:var(--muted)}.badge{border:1px solid var(--line);padding:8px 12px;border-radius:999px;color:var(--green);white-space:nowrap}form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;grid-template-columns:repeat(4,minmax(150px,1fr)) auto auto;gap:10px;margin-bottom:18px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;border:1px solid var(--line);background:#0e151d;color:var(--text)}button{cursor:pointer;background:#225f50;border-color:#307c68}button.secondary{background:transparent}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}table{width:100%;border-collapse:collapse;min-width:1000px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);position:sticky;top:0;background:var(--panel);white-space:nowrap}th button.sort{all:unset;display:inline-flex;align-items:center;gap:7px;cursor:pointer;color:inherit;font:inherit}th button.sort:hover,th button.sort:focus-visible{color:var(--text)}.sort-mark{font-size:10px;color:var(--green)}tr:last-child td{border-bottom:0}.state{color:var(--green)}.ended{color:var(--muted)}.empty{color:var(--muted);padding:28px;text-align:center}.device{font-size:12px;color:var(--muted);max-width:250px;overflow-wrap:anywhere}.foot{color:var(--muted);font-size:12px;margin-top:12px}@media(max-width:900px){form{grid-template-columns:repeat(2,minmax(120px,1fr))}.head{align-items:start;flex-direction:column}}@media(max-width:520px){.wrap{padding:22px 14px}.logo{width:44px;height:44px}.brand-copy h1{font-size:29px}form{grid-template-columns:1fr 1fr}.badge{align-self:flex-start}}
 </style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=badge id=count>Loading…</div></div>
 <form id=filters><input name=username list=recent-username autocomplete=off placeholder=Username aria-label=Username><datalist id=recent-username></datalist><input name=user_agent list=recent-user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><datalist id=recent-user_agent></datalist><input name=channel list=recent-channel autocomplete=off placeholder=Channel aria-label=Channel><datalist id=recent-channel></datalist><input name=stream list=recent-stream autocomplete=off placeholder=Stream aria-label=Stream><datalist id=recent-stream></datalist><input name=provider list=recent-provider autocomplete=off placeholder=Provider aria-label=Provider><datalist id=recent-provider></datalist><input name=client_ip list=recent-client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><datalist id=recent-client_ip></datalist><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
-<div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username>User / device <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot>Times are recorded by the receiver in UTC. The latest 500 matching sessions are shown by default.</div></main>
+<div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username>User / device <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot>Times are recorded by the receiver in UTC. Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
 <script>
 const form=document.querySelector('#filters');
 let sessions=[];
@@ -199,7 +219,8 @@ document.querySelectorAll('button[data-sort]').forEach(button=>button.addEventLi
 form.addEventListener('submit',event=>{event.preventDefault();load()});
 form.elements.status.addEventListener('change',load);
 document.querySelector('#clear').addEventListener('click',()=>{form.reset();load()});
-loadSuggestions();load();setInterval(load,30000);
+async function loadSettings(){try{const response=await fetch('/api/stats');if(!response.ok)return;const data=await response.json();document.querySelector('#min-watch').textContent=data.min_watch_seconds??60}catch(error){}}
+loadSettings();loadSuggestions();load();setInterval(load,30000);
 </script></body></html>"""
 
 

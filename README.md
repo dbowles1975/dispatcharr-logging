@@ -73,6 +73,25 @@ DISPATCHARR_NETWORK=your_dispatcharr_network
 
 If a webhook editor supports custom headers, protect the endpoint by setting a long random `WEBHOOK_TOKEN` in `.env`, then configure the header `Authorization: Bearer <same-token>` on both webhooks. Leave it unset if Dispatcharr cannot send custom headers and the service is only reachable on a trusted Docker network.
 
+## Minimum watch duration
+
+Sessionarr suppresses brief completed sessions caused by buffering or reconnects. The
+default minimum is **60 seconds**. Active sessions always remain visible, and every
+webhook event (including short connections) remains stored in SQLite.
+
+Set the threshold in the Portainer stack environment or `.env`:
+
+```text
+MIN_WATCH_SECONDS=60
+```
+
+Use `30` for a less aggressive filter, `120` for two minutes, or `0` to
+show all completed sessions. Redeploy Sessionarr after changing this setting.
+The history page, `/api/connections`, and the today/week/month counts in
+`/api/stats` apply the threshold. The `active_streams` count always includes
+all active sessions. Existing short sessions are not deleted and reappear if the
+threshold is lowered.
+
 ## How session matching works
 
 Connects open a session. A disconnect closes the newest open session with the same username and user agent. This assumes each device has a unique, stable user agent, as described. If a disconnect has no matching open session, the raw event is still kept and marked as unmatched. Every webhook body is retained in the database for later inspection. Timestamps are receiver arrival times in UTC because the payload templates do not include event timestamps.

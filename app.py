@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from time import sleep
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -23,6 +23,9 @@ MIN_WATCH_SECONDS = max(0, int(os.environ.get("MIN_WATCH_SECONDS", "60")))
 DISPATCHARR_URL = os.environ.get("DISPATCHARR_URL", "").strip().rstrip("/")
 DISPATCHARR_WEB_URL = os.environ.get("DISPATCHARR_WEB_URL", "").strip()
 DISPATCHARR_API_KEY = os.environ.get("DISPATCHARR_API_KEY", "").strip()
+PUSHOVER_APP_TOKEN = os.environ.get("PUSHOVER_APP_TOKEN", "").strip()
+PUSHOVER_USER_KEY = os.environ.get("PUSHOVER_USER_KEY", "").strip()
+PUSHOVER_CONFIGURED = bool(PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY)
 POLL_SECONDS = max(5, int(os.environ.get("DISPATCHARR_POLL_SECONDS", "30")))
 SESSION_FILTERS = ("username", "user_agent", "channel", "stream", "provider", "profile", "client_ip")
 
@@ -87,6 +90,17 @@ def init_db():
                 end_reason TEXT,
                 FOREIGN KEY(start_event_id) REFERENCES events(id),
                 FOREIGN KEY(stop_event_id) REFERENCES events(id)
+            );
+            CREATE TABLE IF NOT EXISTS notification_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                playback_enabled INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO notification_settings (id) VALUES (1);
+            CREATE TABLE IF NOT EXISTS playback_alert_attempts (
+                channel_id TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                attempted_at TEXT NOT NULL,
+                PRIMARY KEY (channel_id, client_id)
             );
             CREATE INDEX IF NOT EXISTS sessions_start_idx ON sessions(started_at DESC);
             CREATE INDEX IF NOT EXISTS sessions_identity_idx ON sessions(username, user_agent, ended_at);
@@ -169,6 +183,73 @@ def record_event(payload):
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def read_notification_settings():
+    with connect_db() as db:
+        enabled = db.execute("SELECT playback_enabled FROM notification_settings WHERE id = 1").fetchone()[0]
+    return {
+        "configured": PUSHOVER_CONFIGURED,
+        "live_sync_enabled": bool(DISPATCHARR_URL),
+        "playback_enabled": bool(enabled),
+        "min_watch_seconds": MIN_WATCH_SECONDS,
+    }
+
+
+def send_pushover(title, message):
+    request = Request("https://api.pushover.net/1/messages.json", data=urlencode({
+        "token": PUSHOVER_APP_TOKEN,
+        "user": PUSHOVER_USER_KEY,
+        "title": title,
+        "message": message,
+    }).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with build_opener(NoRedirects()).open(request, timeout=5) as response:
+            return json.load(response).get("status") == 1
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def send_playback_alerts():
+    if not PUSHOVER_CONFIGURED or not DISPATCHARR_URL:
+        return
+    rows, synced_at, failed = live_snapshot
+    if failed or not synced_at or not rows or not read_notification_settings()["playback_enabled"]:
+        return
+
+    now = datetime.now(timezone.utc)
+    if now - datetime.fromisoformat(synced_at) > timedelta(seconds=POLL_SECONDS * 2):
+        return
+    programs = epg_snapshot
+    for row in rows:
+        started = row["started_at"]
+        if not started or (now - datetime.fromisoformat(started)).total_seconds() < MIN_WATCH_SECONDS:
+            continue
+        with connect_db() as db:
+            claimed = db.execute("""
+                INSERT OR IGNORE INTO playback_alert_attempts (channel_id, client_id, attempted_at)
+                SELECT ?, ?, ? FROM notification_settings WHERE id = 1 AND playback_enabled = 1
+            """, (row["channel_id"], row["client_id"], now.isoformat())).rowcount
+        if not claimed:
+            continue
+        channel = row["channel"] or row["channel_id"]
+        program = program_title_at(programs.get(row["channel_id"]), now)
+        lines = [f"Channel: {channel[:250]}"]
+        if program:
+            lines.append(f"Program: {program[:300]}")
+        if row["user_agent"]:
+            lines.append(f"Device: {row['user_agent'][:250]}")
+        if not send_pushover("Sessionarr playback", "\n".join(lines)):
+            print("Pushover playback notification was not confirmed", flush=True)
+
+
+def poll_playback_alerts():
+    while True:
+        try:
+            send_playback_alerts()
+        except (sqlite3.Error, ValueError) as exc:
+            print(f"Sessionarr playback alert check failed ({type(exc).__name__})", flush=True)
+        sleep(5)
 
 
 def fetch_dispatcharr_status(channel_id=None):
@@ -286,7 +367,8 @@ def poll_dispatcharr():
     epg_failed = False
     while True:
         try:
-            live_snapshot = (read_dispatcharr_clients(), now_iso(), False)
+            clients = read_dispatcharr_clients()
+            synced_at = now_iso()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
             rows, synced_at, failed = live_snapshot
             if not failed:
@@ -294,12 +376,13 @@ def poll_dispatcharr():
             live_snapshot = (rows, synced_at, True)
         else:
             try:
-                refresh_dispatcharr_epg(live_snapshot[0])
+                refresh_dispatcharr_epg(clients)
                 epg_failed = False
             except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
                 if not epg_failed:
                     print(f"Dispatcharr program lookup failed ({type(exc).__name__})", flush=True)
                 epg_failed = True
+            live_snapshot = (clients, synced_at, False)
         sleep(POLL_SECONDS)
 
 
@@ -445,7 +528,7 @@ def page_html():
     return """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>Sessionarr</title><link rel="icon" type="image/svg+xml" href="/favicon.svg?v=__ICON_VERSION__">
 <style>
 :root{color-scheme:dark;--bg:#0c1117;--panel:#141c25;--line:#293541;--muted:#93a4b5;--text:#edf4fa;--green:#5ce0ad;--amber:#ffd166}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,Segoe UI,sans-serif}.wrap{max-width:1500px;margin:auto;padding:32px 24px}.head{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:24px}.brand{display:flex;align-items:center;gap:14px}.logo{width:52px;height:52px;object-fit:contain;flex:none}.brand-copy h1{font-size:34px;line-height:1.1;font-weight:850;letter-spacing:-.045em;margin:0 0 5px;background:linear-gradient(110deg,#edf4fa 10%,#5ce0ad 72%,#ffd166);background-clip:text;-webkit-background-clip:text;color:transparent}.sub{color:var(--muted)}.head-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.badge{text-decoration:none}.head-actions a.badge:hover,.head-actions a.badge:focus-visible{text-decoration:underline}.settings{color:var(--muted)}.settings summary{cursor:pointer}.settings label{display:flex;align-items:center;gap:6px;padding-top:6px}.badge{border:1px solid var(--line);padding:8px 12px;border-radius:999px;color:var(--green);white-space:nowrap}form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;grid-template-columns:repeat(4,minmax(150px,1fr)) auto auto;gap:10px;margin-bottom:18px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;border:1px solid var(--line);background:#0e151d;color:var(--text)}button{cursor:pointer;background:#225f50;border-color:#307c68}button.secondary{background:transparent}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}table{width:100%;border-collapse:collapse;min-width:1000px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);position:sticky;top:0;background:var(--panel);white-space:nowrap}th button.sort{all:unset;display:inline-flex;align-items:center;gap:7px;cursor:pointer;color:inherit;font:inherit}th button.sort:hover,th button.sort:focus-visible{color:var(--text)}.sort-mark{font-size:10px;color:var(--green)}tr:last-child td{border-bottom:0}.state{color:var(--green)}.ended{color:var(--muted)}.empty{color:var(--muted);padding:28px;text-align:center}.device{font-size:12px;color:var(--muted);max-width:250px;overflow-wrap:anywhere}.foot{color:var(--muted);font-size:12px;margin-top:12px}@media(max-width:900px){form{grid-template-columns:repeat(2,minmax(120px,1fr))}.head{align-items:start;flex-direction:column}}@media(max-width:520px){.wrap{padding:22px 14px}.logo{width:44px;height:44px}.brand-copy h1{font-size:29px}form{grid-template-columns:1fr 1fr}.badge{align-self:flex-start}}
-</style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg?v=__ICON_VERSION__" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=head-actions><details class=settings><summary>Settings</summary><label><input type=checkbox id=device-only>Show device only</label></details>__SESSIONS_BADGE__</div></div>
+</style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg?v=__ICON_VERSION__" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=head-actions><details class=settings><summary>Settings</summary><label><input type=checkbox id=device-only>Show device only</label><div id=pushover-settings><label><input type=checkbox id=playback-alerts disabled>Enable playback alerts</label><button type=button class=secondary id=test-pushover disabled>Send test notification</button><div class=foot id=pushover-status role=status></div></div></details>__SESSIONS_BADGE__</div></div>
 <form id=filters><input name=username list=recent-username autocomplete=off placeholder=Username aria-label=Username><datalist id=recent-username></datalist><input name=user_agent list=recent-user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><datalist id=recent-user_agent></datalist><input name=channel list=recent-channel autocomplete=off placeholder=Channel aria-label=Channel><datalist id=recent-channel></datalist><input name=stream list=recent-stream autocomplete=off placeholder=Stream aria-label=Stream><datalist id=recent-stream></datalist><input name=provider list=recent-provider autocomplete=off placeholder=Provider aria-label=Provider><datalist id=recent-provider></datalist><input name=client_ip list=recent-client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><datalist id=recent-client_ip></datalist><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active selected>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
 <div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username><span id=device-heading>User / device</span> <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / program / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot id=live-sync role=status></div><div class=foot> Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
 <script>
@@ -461,6 +544,54 @@ deviceOnly.addEventListener('change',()=>{
   try { localStorage.setItem(deviceOnlyPreference,String(deviceOnly.checked)); } catch {}
   updateDeviceColumn();
 });
+const playbackAlerts=document.querySelector('#playback-alerts');
+const testPushover=document.querySelector('#test-pushover');
+const pushoverStatus=document.querySelector('#pushover-status');
+let notificationSettings;
+function renderNotificationSettings(){
+  playbackAlerts.checked=notificationSettings.playback_enabled;
+  playbackAlerts.disabled=!(notificationSettings.configured&&notificationSettings.live_sync_enabled);
+  testPushover.disabled=!notificationSettings.configured;
+  pushoverStatus.textContent=!notificationSettings.configured?'Set Pushover credentials in Portainer.':
+    !notificationSettings.live_sync_enabled?'Playback alerts require Dispatcharr live sync.':
+    'One alert per connection after '+notificationSettings.min_watch_seconds+' seconds.';
+}
+async function loadNotificationSettings(){
+  try {
+    const response=await fetch('/api/notifications');
+    if(!response.ok)throw Error();
+    notificationSettings=await response.json();
+    renderNotificationSettings();
+  } catch { pushoverStatus.textContent='Unable to load notification settings.'; }
+}
+playbackAlerts.addEventListener('change',async()=>{
+  playbackAlerts.disabled=true;
+  try {
+    const response=await fetch('/api/notifications',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({playback_enabled:playbackAlerts.checked})
+    });
+    if(!response.ok)throw Error();
+    notificationSettings=await response.json();
+    renderNotificationSettings();
+  } catch {
+    renderNotificationSettings();
+    pushoverStatus.textContent='Unable to save notification settings.';
+  }
+});
+testPushover.addEventListener('click',async()=>{
+  testPushover.disabled=true;
+  pushoverStatus.textContent='Sending test notification…';
+  try {
+    const response=await fetch('/api/notifications/test',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:'{}'
+    });
+    if(!response.ok)throw Error();
+    pushoverStatus.textContent='Test notification sent.';
+  } catch { pushoverStatus.textContent='Test failed. Check your credentials and network connection.'; }
+  finally { testPushover.disabled=!notificationSettings.configured; }
+});
+loadNotificationSettings();
 let sessions=[];
 let sortKey='started_at';
 let sortDirection=-1;
@@ -508,6 +639,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, read_sessions(parse_qs(parsed.query)))
         if parsed.path == "/api/suggestions":
             return self.send_json(200, read_recent_values())
+        if parsed.path == "/api/notifications":
+            return self.send_json(200, read_notification_settings())
         if parsed.path == "/api/stats":
             return self.send_json(200, read_stats())
         if parsed.path == "/":
@@ -519,8 +652,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.wfile.write(body)
         self.send_json(404, {"error": "not found"})
 
+    def post_notification_settings(self, path):
+        if self.headers.get_content_type() != "application/json":
+            return self.send_json(415, {"error": "expected application/json"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 1024:
+                return self.send_json(413, {"error": "invalid payload size"})
+            payload = json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeDecodeError):
+            return self.send_json(400, {"error": "invalid JSON"})
+        if not isinstance(payload, dict):
+            return self.send_json(400, {"error": "expected JSON object"})
+        if path == "/api/notifications/test":
+            if not PUSHOVER_CONFIGURED:
+                return self.send_json(409, {"error": "Pushover is not configured"})
+            if not send_pushover("Sessionarr test", "Pushover is connected to Sessionarr."):
+                return self.send_json(502, {"error": "Pushover did not confirm delivery"})
+            return self.send_json(200, {"status": "sent"})
+        enabled = payload.get("playback_enabled")
+        if not isinstance(enabled, bool):
+            return self.send_json(400, {"error": "playback_enabled must be a boolean"})
+        if enabled and not (PUSHOVER_CONFIGURED and DISPATCHARR_URL):
+            return self.send_json(409, {"error": "Pushover credentials and live sync are required"})
+        with connect_db() as db:
+            db.execute("UPDATE notification_settings SET playback_enabled = ? WHERE id = 1", (enabled,))
+        return self.send_json(200, read_notification_settings())
+
     def do_POST(self):
-        if urlparse(self.path).path != "/webhooks/dispatcharr":
+        path = urlparse(self.path).path
+        if path in ("/api/notifications", "/api/notifications/test"):
+            return self.post_notification_settings(path)
+        if path != "/webhooks/dispatcharr":
             return self.send_json(404, {"error": "not found"})
         if WEBHOOK_TOKEN and self.headers.get("Authorization") != f"Bearer {WEBHOOK_TOKEN}":
             return self.send_json(401, {"error": "unauthorized"})
@@ -550,6 +713,8 @@ if __name__ == "__main__":
     init_db()
     if DISPATCHARR_URL:
         Thread(target=poll_dispatcharr, daemon=True).start()
+        if PUSHOVER_CONFIGURED:
+            Thread(target=poll_playback_alerts, daemon=True).start()
     port = int(os.environ.get("PORT", "8080"))
     print(f"Listening on 0.0.0.0:{port}; database: {DB_PATH}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

@@ -107,6 +107,20 @@ URL is configured. It uses `DISPATCHARR_URL` by default. If that address is
 only reachable within Docker, set `DISPATCHARR_WEB_URL` to the base URL you
 open in your browser, for example `https://dispatcharr.example.com`.
 
+## Pushover alerts
+
+Set `PUSHOVER_APP_TOKEN` to your Sessionarr application token and
+`PUSHOVER_USER_KEY` to your Pushover user or group key in Portainer, then
+redeploy. In Sessionarr **Settings**, use **Send test notification** and then
+**Enable playback alerts**. Playback alerts start disabled and require
+Dispatcharr live sync. The switch is stored in the same SQLite volume as history.
+
+A connection still active when it reaches `MIN_WATCH_SECONDS` is eligible for
+one alert, including the channel, program title when available, and device.
+Already-active connections can qualify when you turn alerts on. To avoid
+duplicates after an uncertain delivery or restart, Sessionarr records each
+automatic send attempt in SQLite and logs unconfirmed sends.
+
 ## Program titles
 
 Live sync uses Dispatcharr's `/api/epg/current-programs/` endpoint to look up

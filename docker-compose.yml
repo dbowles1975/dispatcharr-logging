@@ -10,6 +10,9 @@ services:
       WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
       # Completed connections shorter than this are hidden from history and statistics.
       MIN_WATCH_SECONDS: ${MIN_WATCH_SECONDS:-60}
+      DISPATCHARR_URL: ${DISPATCHARR_URL:-}
+      DISPATCHARR_API_KEY: ${DISPATCHARR_API_KEY:-}
+      DISPATCHARR_POLL_SECONDS: ${DISPATCHARR_POLL_SECONDS:-30}
     ports:
       - "${HOST_PORT:-8484}:8080"
     volumes:

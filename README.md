@@ -73,6 +73,29 @@ DISPATCHARR_NETWORK=your_dispatcharr_network
 
 If a webhook editor supports custom headers, protect the endpoint by setting a long random `WEBHOOK_TOKEN` in `.env`, then configure the header `Authorization: Bearer <same-token>` on both webhooks. Leave it unset if Dispatcharr cannot send custom headers and the service is only reachable on a trusted Docker network.
 
+## Live sync with Dispatcharr
+
+To source the Active view and Homepage active count from Dispatcharr, add these
+Portainer stack environment variables and redeploy:
+
+```text
+DISPATCHARR_URL=http://dispatcharr:9191
+DISPATCHARR_API_KEY=<Dispatcharr admin API key>
+DISPATCHARR_POLL_SECONDS=30
+```
+
+Use the actual container DNS name and internal port on the shared Docker network.
+Set the API key in Portainer without committing it to Git. Leave the URL empty
+to use webhook-based active tracking.
+
+Sessionarr polls `/proxy/ts/status` and requests per-channel detail if the
+summary omits clients. It retains the last successful snapshot on a failed poll
+and shows the sync status in the dashboard. Before the first successful poll,
+the active count is `null`. With live sync enabled, the today/week/month counters
+count completed sessions that meet the watch-duration threshold. Webhooks
+continue to supply history and enrich API clients when their IDs match. Polling
+does not modify existing SQLite rows.
+
 ## Minimum watch duration
 
 Sessionarr suppresses brief completed sessions caused by buffering or reconnects. The
@@ -88,16 +111,15 @@ MIN_WATCH_SECONDS=60
 Use `30` for a less aggressive filter, `120` for two minutes, or `0` to
 show all completed sessions. Redeploy Sessionarr after changing this setting.
 The history page, `/api/connections`, and the today/week/month counts in
-`/api/stats` apply the threshold. The `active_streams` count always includes
-all active sessions. Existing short sessions are not deleted and reappear if the
+`/api/stats` apply the threshold. The `active_streams` count includes all clients from the configured live source. Existing short sessions are not deleted and reappear if the
 threshold is lowered.
 
 ## How session matching works
 
-Connects open a session. A disconnect closes the newest open session with the same username and user agent. This assumes each device has a unique, stable user agent, as described. If a disconnect has no matching open session, the raw event is still kept and marked as unmatched. Every webhook body is retained in the database for later inspection. Timestamps are receiver arrival times in UTC because the payload templates do not include event timestamps.
+Connects open one session per supplied client ID. A repeated connect is stored as a raw event and does not open another session. Disconnects use the client ID when available. When either side lacks an ID, Sessionarr falls back to the newest open session with the same username and user agent. If a disconnect has no matching open session, the raw event is still kept and marked as unmatched. Every webhook body is retained in the database for later inspection. Timestamps are receiver arrival times in UTC because the payload templates do not include event timestamps.
 
 The history page supports substring filters for username, user agent, channel, stream, provider, and IP, plus active/ended status. It refreshes every 30 seconds. The JSON API is available at `/api/connections` with the same filters. Summary counts for active streams and sessions started today, this week, and this month are available at `/api/stats`; calendar periods use UTC.
 
 ## Payload expectations
 
-The service accepts `client_connect` and `client_disconnect` events, with fields `username`, `user_agent`, `client_ip`, `channel`, `stream`, `provider`, `profile`, and `client_id`. Unknown optional fields remain preserved in the raw JSON. `client_id` is saved for event inspection but is not used to match sessions.
+The service accepts `client_connect` and `client_disconnect` events, with fields `username`, `user_agent`, `client_ip`, `channel`, `stream`, `provider`, `profile`, and `client_id`. Unknown optional fields remain preserved in the raw JSON. `client_id` is used for webhook matching and to associate live clients with stored webhook metadata.

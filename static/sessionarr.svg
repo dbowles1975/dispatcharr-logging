@@ -1,7 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#5ce0ad"/><stop offset="1" stop-color="#2b9c91"/></linearGradient></defs>
+  <defs>
+    <linearGradient id="session-gradient" x2="100%" y2="100%">
+      <stop stop-color="#5ce0ad"/>
+      <stop offset="1" stop-color="#2b9c91"/>
+    </linearGradient>
+  </defs>
   <rect width="512" height="512" rx="112" fill="#0c1117"/>
-  <path d="M115 111h116c104 0 166 57 166 145S335 401 231 401H115z" fill="none" stroke="url(#g)" stroke-width="34" stroke-linejoin="round"/>
-  <path d="M201 180v151m0-76h87" fill="none" stroke="#edf4fa" stroke-width="28" stroke-linecap="round"/>
-  <circle cx="201" cy="180" r="21" fill="#ffd166"/><circle cx="288" cy="255" r="21" fill="#5ce0ad"/><circle cx="201" cy="331" r="21" fill="#5ce0ad"/>
+  <path d="M350 145 C325 121 292 111 249 111
+           C191 111 149 140 149 184
+           C149 225 188 243 256 256
+           C324 269 363 287 363 328
+           C363 372 321 401 263 401
+           C220 401 187 391 162 367"
+        fill="none" stroke="url(#session-gradient)" stroke-width="43" stroke-linecap="round"/>
+  <circle cx="350" cy="145" r="16" fill="#ffd166"/>
+  <circle cx="256" cy="256" r="14" fill="#edf4fa"/>
+  <circle cx="162" cy="367" r="16" fill="#5ce0ad"/>
 </svg>

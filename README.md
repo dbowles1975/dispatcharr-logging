@@ -96,6 +96,17 @@ count completed sessions that meet the watch-duration threshold. Webhooks
 continue to supply history and enrich API clients when their IDs match. Polling
 does not modify existing SQLite rows.
 
+## Dashboard preferences
+
+In **Settings**, select **Show device only** to display the device or user
+agent in the table without the username. The preference is saved in the current
+browser. Username filters and API fields remain available.
+
+The sessions badge links to Dispatcharr Stats in a new tab when a Dispatcharr
+URL is configured. It uses `DISPATCHARR_URL` by default. If that address is
+only reachable within Docker, set `DISPATCHARR_WEB_URL` to the base URL you
+open in your browser, for example `https://dispatcharr.example.com`.
+
 ## Minimum watch duration
 
 Sessionarr suppresses brief completed sessions caused by buffering or reconnects. The

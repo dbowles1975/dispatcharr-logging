@@ -107,6 +107,17 @@ URL is configured. It uses `DISPATCHARR_URL` by default. If that address is
 only reachable within Docker, set `DISPATCHARR_WEB_URL` to the base URL you
 open in your browser, for example `https://dispatcharr.example.com`.
 
+## Program titles
+
+Live sync uses Dispatcharr's `/api/epg/current-programs/` endpoint to look up
+guide listings by active channel UUID. The dashboard and `/api/connections`
+show the current program on active connections. Completed sessions retain the
+program scheduled at playback start when a matching listing was observed
+during polling. `program_title` is `null` when no matching listing was captured.
+This includes existing history and connections that end before the first poll.
+If the Dispatcharr version lacks the endpoint or the guide has a gap, live
+sessions and webhook history remain available.
+
 ## Minimum watch duration
 
 Sessionarr suppresses brief completed sessions caused by buffering or reconnects. The

@@ -28,6 +28,7 @@ SESSION_FILTERS = ("username", "user_agent", "channel", "stream", "provider", "p
 
 # Replace the entire snapshot at once so readers only see complete results.
 live_snapshot = ((), None, False)
+epg_snapshot = {}
 
 QUALIFYING_SESSION_SQL = """(
     ended_at IS NULL
@@ -93,6 +94,9 @@ def init_db():
             CREATE INDEX IF NOT EXISTS sessions_start_event_idx ON sessions(start_event_id);
             CREATE INDEX IF NOT EXISTS events_received_idx ON events(received_at DESC);
         """)
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
+        if "program_title" not in columns:
+            db.execute("ALTER TABLE sessions ADD COLUMN program_title TEXT")
 
 
 def clean(value, default=""):
@@ -171,10 +175,19 @@ def fetch_dispatcharr_status(channel_id=None):
     path = "/proxy/ts/status"
     if channel_id is not None:
         path += "/" + quote(channel_id, safe="")
-    request = Request(DISPATCHARR_URL + path, headers={
+    return fetch_dispatcharr_json(path)
+
+
+def fetch_dispatcharr_json(path, payload=None):
+    headers = {
         "Accept": "application/json",
         "X-API-Key": DISPATCHARR_API_KEY,
-    })
+    }
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode()
+    request = Request(DISPATCHARR_URL + path, headers=headers, data=data)
     with build_opener(NoRedirects()).open(request, timeout=5) as response:
         return json.load(response)
 
@@ -217,8 +230,60 @@ def read_dispatcharr_clients():
     return tuple(clients.values())
 
 
+def program_title_at(program, timestamp):
+    if program and program[0] <= timestamp < program[1]:
+        return program[2]
+    return None
+
+
+def refresh_dispatcharr_epg(clients):
+    global epg_snapshot
+    now = datetime.now(timezone.utc)
+    channel_ids = sorted({client["channel_id"] for client in clients})
+    programs = {
+        channel_id: epg_snapshot[channel_id]
+        for channel_id in channel_ids
+        if program_title_at(epg_snapshot.get(channel_id), now)
+    }
+    missing = [channel_id for channel_id in channel_ids if channel_id not in programs]
+    for offset in range(0, len(missing), 50):
+        batch = missing[offset:offset + 50]
+        listings = fetch_dispatcharr_json("/api/epg/current-programs/", {"channel_uuids": batch})
+        if not isinstance(listings, list):
+            raise ValueError("Dispatcharr EPG response must be a list")
+        for listing in listings:
+            channel_id = listing.get("channel_uuid")
+            title = clean(listing.get("title"))
+            if channel_id in batch and title:
+                start = datetime.fromisoformat(listing["start_time"])
+                end = datetime.fromisoformat(listing["end_time"])
+                if start.tzinfo is not None and end.tzinfo is not None and start < end:
+                    programs[channel_id] = (start, end, title)
+    epg_snapshot = programs
+
+    starts = []
+    for client in clients:
+        if client["started_at"]:
+            started_at = datetime.fromisoformat(client["started_at"])
+            title = program_title_at(programs.get(client["channel_id"]), started_at)
+            if title:
+                starts.append((title, client["client_id"]))
+    if starts:
+        with connect_db() as db:
+            db.executemany("""
+                UPDATE sessions SET program_title = ?
+                WHERE program_title IS NULL AND id = (
+                    SELECT sessions.id FROM sessions
+                    JOIN events ON events.id = sessions.start_event_id
+                    WHERE events.client_id = ?
+                    ORDER BY sessions.id DESC LIMIT 1
+                )
+            """, starts)
+
+
 def poll_dispatcharr():
     global live_snapshot
+    epg_failed = False
     while True:
         try:
             live_snapshot = (read_dispatcharr_clients(), now_iso(), False)
@@ -227,15 +292,26 @@ def poll_dispatcharr():
             if not failed:
                 print(f"Dispatcharr live sync failed ({type(exc).__name__})", flush=True)
             live_snapshot = (rows, synced_at, True)
+        else:
+            try:
+                refresh_dispatcharr_epg(live_snapshot[0])
+                epg_failed = False
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
+                if not epg_failed:
+                    print(f"Dispatcharr program lookup failed ({type(exc).__name__})", flush=True)
+                epg_failed = True
         sleep(POLL_SECONDS)
 
 
 def read_live_sessions(filters):
     rows, _, _ = live_snapshot
+    programs = epg_snapshot
+    now = datetime.now(timezone.utc)
     matched = []
     with connect_db() as db:
         for client in rows:
             row = dict(client)
+            row["program_title"] = program_title_at(programs.get(row["channel_id"]), now)
             webhook = db.execute("""
                 SELECT sessions.* FROM sessions JOIN events ON events.id = sessions.start_event_id
                 WHERE events.client_id = ?
@@ -371,7 +447,7 @@ def page_html():
 :root{color-scheme:dark;--bg:#0c1117;--panel:#141c25;--line:#293541;--muted:#93a4b5;--text:#edf4fa;--green:#5ce0ad;--amber:#ffd166}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,Segoe UI,sans-serif}.wrap{max-width:1500px;margin:auto;padding:32px 24px}.head{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:24px}.brand{display:flex;align-items:center;gap:14px}.logo{width:52px;height:52px;object-fit:contain;flex:none}.brand-copy h1{font-size:34px;line-height:1.1;font-weight:850;letter-spacing:-.045em;margin:0 0 5px;background:linear-gradient(110deg,#edf4fa 10%,#5ce0ad 72%,#ffd166);background-clip:text;-webkit-background-clip:text;color:transparent}.sub{color:var(--muted)}.head-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.badge{text-decoration:none}.head-actions a.badge:hover,.head-actions a.badge:focus-visible{text-decoration:underline}.settings{color:var(--muted)}.settings summary{cursor:pointer}.settings label{display:flex;align-items:center;gap:6px;padding-top:6px}.badge{border:1px solid var(--line);padding:8px 12px;border-radius:999px;color:var(--green);white-space:nowrap}form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;grid-template-columns:repeat(4,minmax(150px,1fr)) auto auto;gap:10px;margin-bottom:18px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;border:1px solid var(--line);background:#0e151d;color:var(--text)}button{cursor:pointer;background:#225f50;border-color:#307c68}button.secondary{background:transparent}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}table{width:100%;border-collapse:collapse;min-width:1000px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);position:sticky;top:0;background:var(--panel);white-space:nowrap}th button.sort{all:unset;display:inline-flex;align-items:center;gap:7px;cursor:pointer;color:inherit;font:inherit}th button.sort:hover,th button.sort:focus-visible{color:var(--text)}.sort-mark{font-size:10px;color:var(--green)}tr:last-child td{border-bottom:0}.state{color:var(--green)}.ended{color:var(--muted)}.empty{color:var(--muted);padding:28px;text-align:center}.device{font-size:12px;color:var(--muted);max-width:250px;overflow-wrap:anywhere}.foot{color:var(--muted);font-size:12px;margin-top:12px}@media(max-width:900px){form{grid-template-columns:repeat(2,minmax(120px,1fr))}.head{align-items:start;flex-direction:column}}@media(max-width:520px){.wrap{padding:22px 14px}.logo{width:44px;height:44px}.brand-copy h1{font-size:29px}form{grid-template-columns:1fr 1fr}.badge{align-self:flex-start}}
 </style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg?v=__ICON_VERSION__" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=head-actions><details class=settings><summary>Settings</summary><label><input type=checkbox id=device-only>Show device only</label></details>__SESSIONS_BADGE__</div></div>
 <form id=filters><input name=username list=recent-username autocomplete=off placeholder=Username aria-label=Username><datalist id=recent-username></datalist><input name=user_agent list=recent-user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><datalist id=recent-user_agent></datalist><input name=channel list=recent-channel autocomplete=off placeholder=Channel aria-label=Channel><datalist id=recent-channel></datalist><input name=stream list=recent-stream autocomplete=off placeholder=Stream aria-label=Stream><datalist id=recent-stream></datalist><input name=provider list=recent-provider autocomplete=off placeholder=Provider aria-label=Provider><datalist id=recent-provider></datalist><input name=client_ip list=recent-client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><datalist id=recent-client_ip></datalist><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
-<div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username><span id=device-heading>User / device</span> <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot id=live-sync role=status></div><div class=foot> Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
+<div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username><span id=device-heading>User / device</span> <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / program / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot id=live-sync role=status></div><div class=foot> Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
 <script>
 const form=document.querySelector('#filters');
 const deviceOnly=document.querySelector('#device-only');
@@ -394,7 +470,7 @@ function duration(x){const total=seconds(x);if(total===null)return '—';return 
 function esc(value){return String(value||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function sortValue(x,key){if(key==='username'&&deviceOnly.checked)key='user_agent';if(key==='status')return x.ended_at?1:0;if(key==='duration')return seconds(x);if(key==='started_at')return x.started_at?Date.parse(x.started_at):null;if(key==='ended_at')return x.ended_at?Date.parse(x.ended_at):null;return String(x[key]||'').toLocaleLowerCase()}
 function sortedRows(){return [...sessions].sort((a,b)=>{const av=sortValue(a,sortKey),bv=sortValue(b,sortKey);if(av===null&&bv===null)return 0;if(av===null)return 1;if(bv===null)return -1;if(av<bv)return -1*sortDirection;if(av>bv)return sortDirection;return 0})}
-function render(){const body=document.querySelector('#rows');const rows=sortedRows();document.querySelector('#count').textContent=rows.length+' session'+(rows.length===1?'':'s');for(const button of document.querySelectorAll('button[data-sort]')){const active=button.dataset.sort===sortKey;button.parentElement.setAttribute('aria-sort',active?(sortDirection===1?'ascending':'descending'):'none');button.querySelector('.sort-mark').textContent=active?(sortDirection===1?'▲':'▼'):'↕'}if(!rows.length){body.innerHTML='<tr><td colspan=8 class=empty>No matching sessions yet</td></tr>';return}body.innerHTML=rows.map(x=>'<tr><td class="'+(x.ended_at?'ended':'state')+'">'+(x.ended_at?'Ended':'Active')+'</td><td>'+esc(date(x.started_at))+'</td><td>'+esc(date(x.ended_at)||'—')+'</td><td>'+duration(x)+'</td><td>'+(deviceOnly.checked?esc(x.user_agent):esc(x.username)+'<div class=device>'+esc(x.user_agent)+'</div>')+'</td><td>'+esc(x.channel)+'<div class=device>'+esc(x.stream)+'</div></td><td>'+esc(x.provider)+'<div class=device>'+esc(x.profile)+'</div></td><td>'+esc(x.client_ip)+'</td></tr>').join('')}
+function render(){const body=document.querySelector('#rows');const rows=sortedRows();document.querySelector('#count').textContent=rows.length+' session'+(rows.length===1?'':'s');for(const button of document.querySelectorAll('button[data-sort]')){const active=button.dataset.sort===sortKey;button.parentElement.setAttribute('aria-sort',active?(sortDirection===1?'ascending':'descending'):'none');button.querySelector('.sort-mark').textContent=active?(sortDirection===1?'▲':'▼'):'↕'}if(!rows.length){body.innerHTML='<tr><td colspan=8 class=empty>No matching sessions yet</td></tr>';return}body.innerHTML=rows.map(x=>'<tr><td class="'+(x.ended_at?'ended':'state')+'">'+(x.ended_at?'Ended':'Active')+'</td><td>'+esc(date(x.started_at))+'</td><td>'+esc(date(x.ended_at)||'—')+'</td><td>'+duration(x)+'</td><td>'+(deviceOnly.checked?esc(x.user_agent):esc(x.username)+'<div class=device>'+esc(x.user_agent)+'</div>')+'</td><td>'+esc(x.channel)+(x.program_title?'<div>'+esc(x.program_title)+'</div>':'')+'<div class=device>'+esc(x.stream)+'</div></td><td>'+esc(x.provider)+'<div class=device>'+esc(x.profile)+'</div></td><td>'+esc(x.client_ip)+'</td></tr>').join('')}
 async function load(){try{const query=new URLSearchParams(new FormData(form));const response=await fetch('/api/connections?'+query);if(!response.ok)throw new Error('Request failed');sessions=await response.json();render()}catch(error){document.querySelector('#count').textContent='Unable to load';document.querySelector('#rows').innerHTML='<tr><td colspan=8 class=empty>Could not load sessions. Please refresh and try again.</td></tr>'}}
 async function loadSuggestions(){try{const response=await fetch('/api/suggestions');if(!response.ok)return;const values=await response.json();for(const field of ['username','user_agent','channel','stream','provider','client_ip']){const list=document.querySelector('#recent-'+field);list.replaceChildren(...(values[field]||[]).map(value=>{const option=document.createElement('option');option.value=value;return option}))}}catch(error){}}
 document.querySelectorAll('button[data-sort]').forEach(button=>button.addEventListener('click',()=>{const next=button.dataset.sort;if(next===sortKey)sortDirection*=-1;else{sortKey=next;sortDirection=1}render()}));

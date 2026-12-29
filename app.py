@@ -1,16 +1,28 @@
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import timedelta
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from threading import Thread
+from time import sleep
+from urllib.parse import parse_qs, quote, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 DB_PATH = os.environ.get("DB_PATH", "/data/connections.db")
 WEBHOOK_TOKEN = os.environ.get("WEBHOOK_TOKEN", "")
 # Short completed connections can be buffering/reconnect noise. Never discard the raw events.
 MIN_WATCH_SECONDS = max(0, int(os.environ.get("MIN_WATCH_SECONDS", "60")))
+
+DISPATCHARR_URL = os.environ.get("DISPATCHARR_URL", "").strip().rstrip("/")
+DISPATCHARR_API_KEY = os.environ.get("DISPATCHARR_API_KEY", "").strip()
+POLL_SECONDS = max(5, int(os.environ.get("DISPATCHARR_POLL_SECONDS", "30")))
+SESSION_FILTERS = ("username", "user_agent", "channel", "stream", "provider", "profile", "client_ip")
+
+# Replace the entire snapshot at once so readers only see complete results.
+live_snapshot = ((), None, False)
 
 QUALIFYING_SESSION_SQL = """(
     ended_at IS NULL
@@ -22,12 +34,17 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+@contextmanager
 def connect_db():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     db = sqlite3.connect(DB_PATH, timeout=15)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    return db
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        with db:
+            yield db
+    finally:
+        db.close()
 
 
 def init_db():
@@ -67,6 +84,8 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS sessions_start_idx ON sessions(started_at DESC);
             CREATE INDEX IF NOT EXISTS sessions_identity_idx ON sessions(username, user_agent, ended_at);
+            CREATE INDEX IF NOT EXISTS events_client_idx ON events(client_id);
+            CREATE INDEX IF NOT EXISTS sessions_start_event_idx ON sessions(start_event_id);
             CREATE INDEX IF NOT EXISTS events_received_idx ON events(received_at DESC);
         """)
 
@@ -101,16 +120,34 @@ def record_event(payload):
             (received,event,username,user_agent,values["client_id"],values["client_ip"],values["channel"],values["stream"],values["provider"],values["profile"],json.dumps(payload, ensure_ascii=False),"received"))
         event_id = cur.lastrowid
         result = "received"
-        if event == "client_connect":
+        client_id = values["client_id"]
+        matching_sessions = []
+        if client_id:
+            matching_sessions = db.execute("""
+                SELECT sessions.id, sessions.ended_at FROM sessions
+                JOIN events ON events.id = sessions.start_event_id
+                WHERE events.client_id = ?
+                ORDER BY sessions.started_at DESC, sessions.id DESC
+            """, (client_id,)).fetchall()
+        if event == "client_connect" and matching_sessions:
+            result = "duplicate_connect"
+        elif event == "client_connect":
             db.execute("""INSERT INTO sessions
                 (username,user_agent,client_ip,channel,stream,provider,profile,started_at,start_event_id)
                 VALUES (?,?,?,?,?,?,?,?,?)""",
                 (username,user_agent,values["client_ip"],values["channel"],values["stream"],values["provider"],values["profile"],received,event_id))
             result = "session_started"
         else:
-            session = db.execute("""SELECT id FROM sessions
-                WHERE username=? AND user_agent=? AND ended_at IS NULL
-                ORDER BY started_at DESC, id DESC LIMIT 1""", (username,user_agent)).fetchone()
+            session = next((row for row in matching_sessions if row["ended_at"] is None), None)
+            if not matching_sessions:
+                session = db.execute("""
+                    SELECT sessions.id FROM sessions
+                    JOIN events ON events.id = sessions.start_event_id
+                    WHERE sessions.username = ? AND sessions.user_agent = ?
+                      AND sessions.ended_at IS NULL
+                      AND (? = '' OR COALESCE(events.client_id, '') = '')
+                    ORDER BY sessions.started_at DESC, sessions.id DESC LIMIT 1
+                """, (username, user_agent, client_id)).fetchone()
             if session:
                 db.execute("UPDATE sessions SET ended_at=?, stop_event_id=?, end_reason='webhook' WHERE id=?", (received,event_id,session["id"]))
                 result = "session_ended"
@@ -120,19 +157,110 @@ def record_event(payload):
     return result
 
 
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_dispatcharr_status(channel_id=None):
+    path = "/proxy/ts/status"
+    if channel_id is not None:
+        path += "/" + quote(channel_id, safe="")
+    request = Request(DISPATCHARR_URL + path, headers={
+        "Accept": "application/json",
+        "X-API-Key": DISPATCHARR_API_KEY,
+    })
+    with build_opener(NoRedirects()).open(request, timeout=5) as response:
+        return json.load(response)
+
+
+def read_dispatcharr_clients():
+    summary = fetch_dispatcharr_status()
+    if not isinstance(summary, dict) or not isinstance(summary.get("channels"), list):
+        raise ValueError("Dispatcharr status is missing its channels list")
+    clients = {}
+    for channel in summary["channels"]:
+        channel_id = clean(channel["channel_id"])
+        if not channel_id:
+            raise ValueError("Dispatcharr status is missing a channel ID")
+        detail = channel
+        if len(channel["clients"]) != channel["client_count"]:
+            detail = fetch_dispatcharr_status(channel_id)
+        if not isinstance(detail["clients"], list) or len(detail["clients"]) != detail["client_count"]:
+            raise ValueError("Dispatcharr returned an incomplete client list")
+        for client in detail["clients"]:
+            client_id = clean(client["client_id"])
+            if not client_id:
+                raise ValueError("Dispatcharr status is missing a client ID")
+            connected_at = client.get("connected_at")
+            started_at = None
+            if connected_at is not None:
+                started_at = datetime.fromtimestamp(float(connected_at), timezone.utc).isoformat()
+            clients[channel_id, client_id] = {
+                "client_id": client_id,
+                "channel_id": channel_id,
+                "username": clean(client.get("username")),
+                "user_agent": clean(client.get("user_agent")),
+                "client_ip": clean(client.get("ip_address")),
+                "channel": clean(detail.get("channel_name") or channel.get("channel_name")),
+                "stream": clean(detail.get("stream_name") or channel.get("stream_name")),
+                "provider": "",
+                "profile": "",
+                "started_at": started_at,
+                "ended_at": None,
+            }
+    return tuple(clients.values())
+
+
+def poll_dispatcharr():
+    global live_snapshot
+    while True:
+        try:
+            live_snapshot = (read_dispatcharr_clients(), now_iso(), False)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            rows, synced_at, failed = live_snapshot
+            if not failed:
+                print(f"Dispatcharr live sync failed ({type(exc).__name__})", flush=True)
+            live_snapshot = (rows, synced_at, True)
+        sleep(POLL_SECONDS)
+
+
+def read_live_sessions(filters):
+    rows, _, _ = live_snapshot
+    matched = []
+    with connect_db() as db:
+        for client in rows:
+            row = dict(client)
+            webhook = db.execute("""
+                SELECT sessions.* FROM sessions JOIN events ON events.id = sessions.start_event_id
+                WHERE events.client_id = ?
+                ORDER BY sessions.id DESC LIMIT 1
+            """, (row["client_id"],)).fetchone()
+            if webhook:
+                row["id"] = webhook["id"]
+                for field in (*SESSION_FILTERS, "started_at"):
+                    row[field] = row[field] or webhook[field]
+            row["username"] = row["username"] or "Unknown"
+            if all(value.casefold() in clean(row[field]).casefold() for field, value in filters.items()):
+                matched.append(row)
+    return matched
+
+
 def read_sessions(query):
     terms = []
     args = []
-    for key in ("username", "user_agent", "channel", "stream", "provider", "profile", "client_ip"):
+    filters = {}
+    for key in SESSION_FILTERS:
         value = clean(query.get(key, [""])[0])
         if value:
+            filters[key] = value
             terms.append(f"{key} LIKE ?")
             args.append(f"%{value}%")
     status = clean(query.get("status", [""])[0])
-    if status == "active":
-        terms.append("ended_at IS NULL")
-    elif status == "ended":
+    if DISPATCHARR_URL or status == "ended":
         terms.append("ended_at IS NOT NULL")
+    elif status == "active":
+        terms.append("ended_at IS NULL")
     # Active sessions always show. Only completed short sessions are filtered.
     terms.append(QUALIFYING_SESSION_SQL)
     args.append(MIN_WATCH_SECONDS)
@@ -142,9 +270,16 @@ def read_sessions(query):
         limit = min(1000, max(1, int(query.get("limit", ["500"])[0])))
     except ValueError:
         pass
-    with connect_db() as db:
-        rows = db.execute(f"SELECT * FROM sessions{where} ORDER BY started_at DESC LIMIT ?", (*args, limit)).fetchall()
-    return [dict(r) for r in rows]
+    rows = []
+    if not DISPATCHARR_URL or status != "active":
+        with connect_db() as db:
+            rows = [dict(row) for row in db.execute(
+                f"SELECT * FROM sessions{where} ORDER BY started_at DESC LIMIT ?", (*args, limit)
+            )]
+    if DISPATCHARR_URL and status != "ended":
+        rows.extend(read_live_sessions(filters))
+        rows.sort(key=lambda row: row["started_at"] or "", reverse=True)
+    return rows[:limit]
 
 
 def read_stats():
@@ -152,22 +287,31 @@ def read_stats():
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     week = today - timedelta(days=today.weekday())
     month = today.replace(day=1)
+    history_sql = QUALIFYING_SESSION_SQL
+    if DISPATCHARR_URL:
+        history_sql += " AND ended_at IS NOT NULL"
     with connect_db() as db:
         active = db.execute("SELECT COUNT(*) FROM sessions WHERE ended_at IS NULL").fetchone()[0]
         today_count = db.execute(
-            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {QUALIFYING_SESSION_SQL}",
+            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {history_sql}",
             (today.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
         ).fetchone()[0]
         week_count = db.execute(
-            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {QUALIFYING_SESSION_SQL}",
+            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {history_sql}",
             (week.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
         ).fetchone()[0]
         month_count = db.execute(
-            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {QUALIFYING_SESSION_SQL}",
+            f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {history_sql}",
             (month.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
         ).fetchone()[0]
+    live_rows, synced_at, failed = live_snapshot
     return {
-        "active_streams": active,
+        "active_streams": (len(live_rows) if synced_at else None) if DISPATCHARR_URL else active,
+        "live_sync": {
+            "enabled": bool(DISPATCHARR_URL),
+            "last_success_at": synced_at,
+            "failed": failed,
+        },
         "streams_today": today_count,
         "streams_this_week": week_count,
         "streams_this_month": month_count,
@@ -200,15 +344,15 @@ def page_html():
 :root{color-scheme:dark;--bg:#0c1117;--panel:#141c25;--line:#293541;--muted:#93a4b5;--text:#edf4fa;--green:#5ce0ad;--amber:#ffd166}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,Segoe UI,sans-serif}.wrap{max-width:1500px;margin:auto;padding:32px 24px}.head{display:flex;justify-content:space-between;gap:16px;align-items:center;margin-bottom:24px}.brand{display:flex;align-items:center;gap:14px}.logo{width:52px;height:52px;object-fit:contain;flex:none}.brand-copy h1{font-size:34px;line-height:1.1;font-weight:850;letter-spacing:-.045em;margin:0 0 5px;background:linear-gradient(110deg,#edf4fa 10%,#5ce0ad 72%,#ffd166);background-clip:text;-webkit-background-clip:text;color:transparent}.sub{color:var(--muted)}.badge{border:1px solid var(--line);padding:8px 12px;border-radius:999px;color:var(--green);white-space:nowrap}form{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px;display:grid;grid-template-columns:repeat(4,minmax(150px,1fr)) auto auto;gap:10px;margin-bottom:18px}input,select,button{font:inherit;border-radius:8px;padding:10px 12px;border:1px solid var(--line);background:#0e151d;color:var(--text)}button{cursor:pointer;background:#225f50;border-color:#307c68}button.secondary{background:transparent}.tablewrap{overflow:auto;border:1px solid var(--line);border-radius:14px;background:var(--panel)}table{width:100%;border-collapse:collapse;min-width:1000px}th,td{text-align:left;padding:12px 14px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);position:sticky;top:0;background:var(--panel);white-space:nowrap}th button.sort{all:unset;display:inline-flex;align-items:center;gap:7px;cursor:pointer;color:inherit;font:inherit}th button.sort:hover,th button.sort:focus-visible{color:var(--text)}.sort-mark{font-size:10px;color:var(--green)}tr:last-child td{border-bottom:0}.state{color:var(--green)}.ended{color:var(--muted)}.empty{color:var(--muted);padding:28px;text-align:center}.device{font-size:12px;color:var(--muted);max-width:250px;overflow-wrap:anywhere}.foot{color:var(--muted);font-size:12px;margin-top:12px}@media(max-width:900px){form{grid-template-columns:repeat(2,minmax(120px,1fr))}.head{align-items:start;flex-direction:column}}@media(max-width:520px){.wrap{padding:22px 14px}.logo{width:44px;height:44px}.brand-copy h1{font-size:29px}form{grid-template-columns:1fr 1fr}.badge{align-self:flex-start}}
 </style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=badge id=count>Loading…</div></div>
 <form id=filters><input name=username list=recent-username autocomplete=off placeholder=Username aria-label=Username><datalist id=recent-username></datalist><input name=user_agent list=recent-user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><datalist id=recent-user_agent></datalist><input name=channel list=recent-channel autocomplete=off placeholder=Channel aria-label=Channel><datalist id=recent-channel></datalist><input name=stream list=recent-stream autocomplete=off placeholder=Stream aria-label=Stream><datalist id=recent-stream></datalist><input name=provider list=recent-provider autocomplete=off placeholder=Provider aria-label=Provider><datalist id=recent-provider></datalist><input name=client_ip list=recent-client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><datalist id=recent-client_ip></datalist><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
-<div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username>User / device <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot>Times are recorded by the receiver in UTC. Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
+<div class=tablewrap><table><thead><tr><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username>User / device <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th></tr></thead><tbody id=rows><tr><td colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot id=live-sync role=status></div><div class=foot> Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
 <script>
 const form=document.querySelector('#filters');
 let sessions=[];
 let sortKey='started_at';
 let sortDirection=-1;
 function date(value){return value?new Date(value).toLocaleString():''}
-function seconds(x){return Math.max(0,Math.floor(((x.ended_at?Date.parse(x.ended_at):Date.now())-Date.parse(x.started_at))/1000))}
-function duration(x){const total=seconds(x);return Math.floor(total/3600)+'h '+Math.floor(total%3600/60)+'m '+total%60+'s'}
+function seconds(x){if(!x.started_at)return null;return Math.max(0,Math.floor(((x.ended_at?Date.parse(x.ended_at):Date.now())-Date.parse(x.started_at))/1000))}
+function duration(x){const total=seconds(x);if(total===null)return '—';return Math.floor(total/3600)+'h '+Math.floor(total%3600/60)+'m '+total%60+'s'}
 function esc(value){return String(value||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function sortValue(x,key){if(key==='status')return x.ended_at?1:0;if(key==='duration')return seconds(x);if(key==='started_at')return x.started_at?Date.parse(x.started_at):null;if(key==='ended_at')return x.ended_at?Date.parse(x.ended_at):null;return String(x[key]||'').toLocaleLowerCase()}
 function sortedRows(){return [...sessions].sort((a,b)=>{const av=sortValue(a,sortKey),bv=sortValue(b,sortKey);if(av===null&&bv===null)return 0;if(av===null)return 1;if(bv===null)return -1;if(av<bv)return -1*sortDirection;if(av>bv)return sortDirection;return 0})}
@@ -219,8 +363,8 @@ document.querySelectorAll('button[data-sort]').forEach(button=>button.addEventLi
 form.addEventListener('submit',event=>{event.preventDefault();load()});
 form.elements.status.addEventListener('change',load);
 document.querySelector('#clear').addEventListener('click',()=>{form.reset();load()});
-async function loadSettings(){try{const response=await fetch('/api/stats');if(!response.ok)return;const data=await response.json();document.querySelector('#min-watch').textContent=data.min_watch_seconds??60}catch(error){}}
-loadSettings();loadSuggestions();load();setInterval(load,30000);
+async function loadSettings(){try{const response=await fetch('/api/stats');if(!response.ok)return;const data=await response.json();document.querySelector('#min-watch').textContent=data.min_watch_seconds??60;const sync=data.live_sync;if(sync?.enabled){const message=sync.last_success_at?'Last live sync '+date(sync.last_success_at):'Waiting for live data';document.querySelector('#live-sync').textContent=sync.failed?'Live sync failed. '+message:message}}catch(error){}}
+loadSettings();loadSuggestions();load();setInterval(()=>{loadSettings();load()},30000);
 </script></body></html>"""
 
 
@@ -285,7 +429,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if DISPATCHARR_URL:
+        endpoint = urlparse(DISPATCHARR_URL)
+        if endpoint.scheme not in ("http", "https") or not endpoint.hostname or not DISPATCHARR_API_KEY:
+            raise SystemExit("Live sync requires an HTTP(S) DISPATCHARR_URL and DISPATCHARR_API_KEY")
     init_db()
+    if DISPATCHARR_URL:
+        Thread(target=poll_dispatcharr, daemon=True).start()
     port = int(os.environ.get("PORT", "8080"))
     print(f"Listening on 0.0.0.0:{port}; database: {DB_PATH}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

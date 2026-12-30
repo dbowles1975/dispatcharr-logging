@@ -496,7 +496,6 @@ def read_recent_values():
                 WHERE {field} IS NOT NULL AND trim({field}) <> ''
                 GROUP BY {field}
                 ORDER BY MAX(started_at) DESC
-                LIMIT 50
             """).fetchall()
             values[field] = [row["value"] for row in rows]
     return values
@@ -550,8 +549,17 @@ def page_html():
   tbody .empty{padding:12px}
   .device{max-width:none}
 }
+  .filter-field{display:flex;min-width:0;position:relative}
+  .filter-field input{flex:1;width:100%;min-width:0;border-radius:8px 0 0 8px}
+  .filter-picker{flex:none}
+  .filter-picker summary{display:grid;place-items:center;height:100%;min-width:42px;cursor:pointer;
+    list-style:none;border:1px solid var(--line);border-left:0;border-radius:0 8px 8px 0;background:#0e151d}
+  .filter-picker summary::-webkit-details-marker{display:none}
+  .filter-options{display:grid;gap:2px;position:absolute;inset-inline:0;top:100%;z-index:3;
+    max-height:240px;overflow:auto;padding:6px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+  .filter-options button{width:100%;text-align:left;overflow-wrap:anywhere;background:#0e151d}
 </style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg?v=__ICON_VERSION__" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=head-actions><details class=settings><summary>Settings</summary><label><input type=checkbox id=device-only>Show device only</label><div id=pushover-settings><label><input type=checkbox id=playback-alerts disabled>Enable playback alerts</label><button type=button class=secondary id=test-pushover disabled>Send test notification</button><div class=foot id=pushover-status role=status></div></div></details>__SESSIONS_BADGE__</div></div>
-<form id=filters><input name=username list=recent-username autocomplete=off placeholder=Username aria-label=Username><datalist id=recent-username></datalist><input name=user_agent list=recent-user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><datalist id=recent-user_agent></datalist><input name=channel list=recent-channel autocomplete=off placeholder=Channel aria-label=Channel><datalist id=recent-channel></datalist><input name=stream list=recent-stream autocomplete=off placeholder=Stream aria-label=Stream><datalist id=recent-stream></datalist><input name=provider list=recent-provider autocomplete=off placeholder=Provider aria-label=Provider><datalist id=recent-provider></datalist><input name=client_ip list=recent-client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><datalist id=recent-client_ip></datalist><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active selected>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
+<form id=filters><div class=filter-field><input name=username autocomplete=off placeholder=Username aria-label=Username><details class=filter-picker><summary aria-label="Browse username values" title="Browse choices">▾</summary><div class=filter-options id=recent-username>Loading…</div></details></div><div class=filter-field><input name=user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><details class=filter-picker><summary aria-label="Browse device / user agent values" title="Browse choices">▾</summary><div class=filter-options id=recent-user_agent>Loading…</div></details></div><div class=filter-field><input name=channel autocomplete=off placeholder=Channel aria-label=Channel><details class=filter-picker><summary aria-label="Browse channel values" title="Browse choices">▾</summary><div class=filter-options id=recent-channel>Loading…</div></details></div><div class=filter-field><input name=stream autocomplete=off placeholder=Stream aria-label=Stream><details class=filter-picker><summary aria-label="Browse stream values" title="Browse choices">▾</summary><div class=filter-options id=recent-stream>Loading…</div></details></div><div class=filter-field><input name=provider autocomplete=off placeholder=Provider aria-label=Provider><details class=filter-picker><summary aria-label="Browse provider values" title="Browse choices">▾</summary><div class=filter-options id=recent-provider>Loading…</div></details></div><div class=filter-field><input name=client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><details class=filter-picker><summary aria-label="Browse client ip values" title="Browse choices">▾</summary><div class=filter-options id=recent-client_ip>Loading…</div></details></div><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active selected>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
 <div class=tablewrap><table role=table><thead role=rowgroup><tr role=row><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username><span id=device-heading>User / device</span> <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / program / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th></tr></thead><tbody id=rows role=rowgroup><tr role=row><td role=cell colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot id=live-sync role=status></div><div class=foot> Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
 <script>
 const form=document.querySelector('#filters');
@@ -625,14 +633,51 @@ function sortValue(x,key){if(key==='username'&&deviceOnly.checked)key='user_agen
 function sortedRows(){return [...sessions].sort((a,b)=>{const av=sortValue(a,sortKey),bv=sortValue(b,sortKey);if(av===null&&bv===null)return 0;if(av===null)return 1;if(bv===null)return -1;if(av<bv)return -1*sortDirection;if(av>bv)return sortDirection;return 0})}
 function render(){const body=document.querySelector('#rows');const rows=sortedRows();document.querySelector('#count').textContent=rows.length+' session'+(rows.length===1?'':'s');for(const button of document.querySelectorAll('button[data-sort]')){const active=button.dataset.sort===sortKey;button.parentElement.setAttribute('aria-sort',active?(sortDirection===1?'ascending':'descending'):'none');button.querySelector('.sort-mark').textContent=active?(sortDirection===1?'▲':'▼'):'↕'}if(!rows.length){body.innerHTML='<tr role=row><td role=cell colspan=8 class=empty>No matching sessions yet</td></tr>';return}body.innerHTML=rows.map(x=>'<tr role=row><td role=cell class="'+(x.ended_at?'ended':'state')+'">'+(x.ended_at?'Ended':'Active')+'</td><td role=cell data-full>'+(deviceOnly.checked?esc(x.user_agent):esc(x.username)+'<div class=device>'+esc(x.user_agent)+'</div>')+'</td><td role=cell data-full>'+esc(x.channel)+(x.program_title?'<div>'+esc(x.program_title)+'</div>':'')+'<div class=device>'+esc(x.stream)+'</div></td><td role=cell data-label="Duration">'+duration(x)+'</td><td role=cell data-label="Provider / profile">'+esc(x.provider)+'<div class=device>'+esc(x.profile)+'</div></td><td role=cell data-label="IP">'+esc(x.client_ip)+'</td><td role=cell data-label="Started">'+esc(date(x.started_at))+'</td><td role=cell data-label="Ended">'+esc(date(x.ended_at)||'—')+'</td></tr>').join('')}
 async function load(){try{const query=new URLSearchParams(new FormData(form));const response=await fetch('/api/connections?'+query);if(!response.ok)throw new Error('Request failed');sessions=await response.json();render()}catch(error){document.querySelector('#count').textContent='Unable to load';document.querySelector('#rows').innerHTML='<tr role=row><td role=cell colspan=8 class=empty>Could not load sessions. Please refresh and try again.</td></tr>'}}
-async function loadSuggestions(){try{const response=await fetch('/api/suggestions');if(!response.ok)return;const values=await response.json();for(const field of ['username','user_agent','channel','stream','provider','client_ip']){const list=document.querySelector('#recent-'+field);list.replaceChildren(...(values[field]||[]).map(value=>{const option=document.createElement('option');option.value=value;return option}))}}catch(error){}}
+const pickers=[...form.querySelectorAll('.filter-picker')];
+for(const picker of pickers){
+  picker.addEventListener('toggle',async()=>{
+    if(!picker.open)return;
+    for(const other of pickers){if(other!==picker)other.open=false}
+    const input=picker.parentElement.querySelector('input');
+    const list=picker.querySelector('.filter-options');
+    list.textContent='Loading…';
+    try {
+      const response=await fetch('/api/suggestions');
+      if(!response.ok)throw Error();
+      const values=(await response.json())[input.name]||[];
+      if(!picker.open)return;
+      list.replaceChildren(...['',...values].map(value=>{
+        const option=document.createElement('button');
+        option.type='button';
+        option.textContent=value||'Any';
+        option.addEventListener('click',()=>{
+          input.value=value;
+          picker.open=false;
+          input.focus();
+          load();
+        });
+        return option;
+      }));
+    } catch { list.textContent='Unable to load choices.'; }
+  });
+}
+document.addEventListener('click',event=>{
+  for(const picker of pickers){if(!picker.contains(event.target))picker.open=false}
+});
+form.addEventListener('keydown',event=>{
+  const picker=event.target.closest('.filter-picker');
+  if(event.key==='Escape'&&picker?.open){
+    picker.open=false;
+    picker.querySelector('summary').focus();
+  }
+});
 document.querySelectorAll('button[data-sort]').forEach(button=>button.addEventListener('click',()=>{const next=button.dataset.sort;if(next===sortKey)sortDirection*=-1;else{sortKey=next;sortDirection=1}render()}));
 form.addEventListener('submit',event=>{event.preventDefault();load()});
 form.elements.status.addEventListener('change',load);
 document.querySelector('#clear').addEventListener('click',()=>{form.reset();load()});
 async function loadSettings(){try{const response=await fetch('/api/stats');if(!response.ok)return;const data=await response.json();document.querySelector('#min-watch').textContent=data.min_watch_seconds??60;const sync=data.live_sync;if(sync?.enabled){const message=sync.last_success_at?'Last live sync '+date(sync.last_success_at):'Waiting for live data';document.querySelector('#live-sync').textContent=sync.failed?'Live sync failed. '+message:message}}catch(error){}}
 if(deviceOnly.checked)updateDeviceColumn();
-loadSettings();loadSuggestions();load();setInterval(()=>{loadSettings();load()},30000);
+loadSettings();load();setInterval(()=>{loadSettings();load()},30000);
 </script></body></html>""".replace("__ICON_VERSION__", icon_version).replace("__SESSIONS_BADGE__", badge, 1)
 
 

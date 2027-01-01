@@ -43,7 +43,7 @@ class PushoverTests(unittest.TestCase):
             app.init_db()
             app.send_playback_alerts()
             send.assert_called_once_with(
-                "Sessionarr playback", "Channel: News\nProgram: Evening News\nDevice: Living room",
+                "Sessionarr Playback", "Channel: News\nProgram: Evening News\nDevice: Living room",
             )
 
     def test_send_uses_credentials_without_exposing_them_in_settings(self):

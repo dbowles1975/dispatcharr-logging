@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sqlite3
@@ -109,8 +110,14 @@ def init_db():
             CREATE INDEX IF NOT EXISTS events_received_idx ON events(received_at DESC);
         """)
         columns = {row["name"] for row in db.execute("PRAGMA table_info(sessions)")}
-        if "program_title" not in columns:
-            db.execute("ALTER TABLE sessions ADD COLUMN program_title TEXT")
+        for name in ("program_title", "program_subtitle", "program_description"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE sessions ADD COLUMN {name} TEXT")
+        settings_columns = {row["name"] for row in db.execute("PRAGMA table_info(notification_settings)")}
+        if "selected_users" not in settings_columns:
+            db.execute("ALTER TABLE notification_settings ADD COLUMN selected_users TEXT")
+        if "include_logo" not in settings_columns:
+            db.execute("ALTER TABLE notification_settings ADD COLUMN include_logo INTEGER NOT NULL DEFAULT 0")
 
 
 def clean(value, default=""):
@@ -187,22 +194,35 @@ class NoRedirects(HTTPRedirectHandler):
 
 def read_notification_settings():
     with connect_db() as db:
-        enabled = db.execute("SELECT playback_enabled FROM notification_settings WHERE id = 1").fetchone()[0]
+        settings = db.execute("SELECT * FROM notification_settings WHERE id = 1").fetchone()
+        users = [row[0] for row in db.execute("""
+            SELECT DISTINCT username FROM sessions
+            WHERE trim(username) <> '' AND username <> 'Unknown' ORDER BY username COLLATE NOCASE
+        """)]
     return {
         "configured": PUSHOVER_CONFIGURED,
         "live_sync_enabled": bool(DISPATCHARR_URL),
-        "playback_enabled": bool(enabled),
+        "playback_enabled": bool(settings["playback_enabled"]),
+        "selected_users": json.loads(settings["selected_users"]) if settings["selected_users"] is not None else None,
+        "include_logo": bool(settings["include_logo"]),
+        "available_users": users,
         "min_watch_seconds": MIN_WATCH_SECONDS,
     }
 
 
-def send_pushover(title, message):
-    request = Request("https://api.pushover.net/1/messages.json", data=urlencode({
+def send_pushover(title, message, attachment=None):
+    payload = {
         "token": PUSHOVER_APP_TOKEN,
         "user": PUSHOVER_USER_KEY,
         "title": title,
         "message": message,
-    }).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"})
+    }
+    if attachment:
+        content, mime_type = attachment
+        payload["attachment_base64"] = base64.b64encode(content).decode("ascii")
+        payload["attachment_type"] = mime_type
+    request = Request("https://api.pushover.net/1/messages.json", data=urlencode(payload).encode(),
+                      headers={"Content-Type": "application/x-www-form-urlencoded"})
     try:
         with build_opener(NoRedirects()).open(request, timeout=5) as response:
             return json.load(response).get("status") == 1
@@ -210,11 +230,33 @@ def send_pushover(title, message):
         return False
 
 
+def read_channel_logo(logo_id):
+    if not isinstance(logo_id, int) or logo_id < 1:
+        return None
+    request = Request(f"{DISPATCHARR_URL}/api/channels/logos/{logo_id}/cache/",
+                      headers={"X-API-Key": DISPATCHARR_API_KEY})
+    limit = 1024 * 1024
+    try:
+        with build_opener(NoRedirects()).open(request, timeout=3) as response:
+            mime_type = response.headers.get_content_type()
+            if mime_type not in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+                return None
+            content = response.read(limit + 1)
+            if 0 < len(content) <= limit:
+                return content, mime_type
+    except OSError:
+        pass
+    return None
+
+
 def send_playback_alerts():
     if not PUSHOVER_CONFIGURED or not DISPATCHARR_URL:
         return
     rows, synced_at, failed = live_snapshot
-    if failed or not synced_at or not rows or not read_notification_settings()["playback_enabled"]:
+    if failed or not synced_at or not rows:
+        return
+    settings = read_notification_settings()
+    if not settings["playback_enabled"]:
         return
 
     now = datetime.now(timezone.utc)
@@ -226,6 +268,15 @@ def send_playback_alerts():
         if not started or (now - datetime.fromisoformat(started)).total_seconds() < MIN_WATCH_SECONDS:
             continue
         with connect_db() as db:
+            if settings["selected_users"] is not None:
+                user = db.execute("""
+                    SELECT sessions.username FROM sessions JOIN events ON events.id = sessions.start_event_id
+                    WHERE events.client_id = ? AND trim(sessions.username) <> ''
+                      AND sessions.username <> 'Unknown'
+                    ORDER BY sessions.id DESC LIMIT 1
+                """, (row["client_id"],)).fetchone()
+                if not user or user[0] not in settings["selected_users"]:
+                    continue
             claimed = db.execute("""
                 INSERT OR IGNORE INTO playback_alert_attempts (channel_id, client_id, attempted_at)
                 SELECT ?, ?, ? FROM notification_settings WHERE id = 1 AND playback_enabled = 1
@@ -235,11 +286,15 @@ def send_playback_alerts():
         channel = row["channel"] or row["channel_id"]
         program = program_title_at(programs.get(row["channel_id"]), now)
         lines = [f"Channel: {channel[:250]}"]
-        if program:
+        if program and program.casefold() != channel.casefold():
             lines.append(f"Program: {program[:300]}")
         if row["user_agent"]:
             lines.append(f"Device: {row['user_agent'][:250]}")
-        if not send_pushover("Sessionarr playback", "\n".join(lines)):
+        attachment = read_channel_logo(row.get("logo_id")) if settings["include_logo"] else None
+        message = "\n".join(lines)
+        sent = (send_pushover("Sessionarr Playback", message, attachment)
+                if attachment else send_pushover("Sessionarr Playback", message))
+        if not sent:
             print("Pushover playback notification was not confirmed", flush=True)
 
 
@@ -298,6 +353,7 @@ def read_dispatcharr_clients():
             clients[channel_id, client_id] = {
                 "client_id": client_id,
                 "channel_id": channel_id,
+                "logo_id": detail.get("logo_id") or channel.get("logo_id"),
                 "username": clean(client.get("username")),
                 "user_agent": clean(client.get("user_agent")),
                 "client_ip": clean(client.get("ip_address")),
@@ -339,7 +395,10 @@ def refresh_dispatcharr_epg(clients):
                 start = datetime.fromisoformat(listing["start_time"])
                 end = datetime.fromisoformat(listing["end_time"])
                 if start.tzinfo is not None and end.tzinfo is not None and start < end:
-                    programs[channel_id] = (start, end, title)
+                    programs[channel_id] = (
+                        start, end, title, clean(listing.get("sub_title")) or None,
+                        clean(listing.get("description")) or None,
+                    )
     epg_snapshot = programs
 
     starts = []
@@ -348,11 +407,13 @@ def refresh_dispatcharr_epg(clients):
             started_at = datetime.fromisoformat(client["started_at"])
             title = program_title_at(programs.get(client["channel_id"]), started_at)
             if title:
-                starts.append((title, client["client_id"]))
+                program = programs[client["channel_id"]]
+                subtitle, description = (program[3:] + (None, None))[:2]
+                starts.append((title, subtitle, description, client["client_id"]))
     if starts:
         with connect_db() as db:
             db.executemany("""
-                UPDATE sessions SET program_title = ?
+                UPDATE sessions SET program_title = ?, program_subtitle = ?, program_description = ?
                 WHERE program_title IS NULL AND id = (
                     SELECT sessions.id FROM sessions
                     JOIN events ON events.id = sessions.start_event_id
@@ -394,7 +455,11 @@ def read_live_sessions(filters):
     with connect_db() as db:
         for client in rows:
             row = dict(client)
-            row["program_title"] = program_title_at(programs.get(row["channel_id"]), now)
+            program = programs.get(row["channel_id"])
+            row["program_title"] = program_title_at(program, now)
+            subtitle, description = (program[3:] + (None, None))[:2] if row["program_title"] else (None, None)
+            row["program_subtitle"] = subtitle
+            row["program_description"] = description
             webhook = db.execute("""
                 SELECT sessions.* FROM sessions JOIN events ON events.id = sessions.start_event_id
                 WHERE events.client_id = ?
@@ -485,6 +550,58 @@ def read_stats():
 
 
 
+def read_dashboard_stats(query):
+    now = datetime.now(timezone.utc)
+    period = query.get("period", ["7"])[0]
+    cutoff = now - timedelta(days=30 if period == "30" else 7)
+    if period == "today":
+        try:
+            cutoff = datetime.fromisoformat(query.get("since", [""])[0])
+            if not now - timedelta(hours=26) <= cutoff <= now:
+                raise ValueError
+        except (TypeError, ValueError):
+            cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    identity = "user_agent" if query.get("device", ["0"])[0] == "1" else "username"
+    with connect_db() as db:
+        rows = [dict(row) for row in db.execute("""
+            SELECT username, user_agent, channel, started_at, ended_at FROM sessions
+            WHERE (? = 0 AND ended_at IS NULL)
+               OR (julianday(ended_at) > julianday(?)
+                   AND ROUND((julianday(ended_at) - julianday(started_at)) * 86400, 3) >= ?)
+        """, (bool(DISPATCHARR_URL), cutoff.isoformat(), MIN_WATCH_SECONDS))]
+    if DISPATCHARR_URL:
+        live_rows, _, failed = live_snapshot
+        if not failed and live_rows:
+            rows.extend(read_live_sessions({}))
+    identities, channels, changes = {}, {}, {}
+    total = 0
+    for row in rows:
+        if not row["started_at"]:
+            continue
+        start = max(cutoff, datetime.fromisoformat(row["started_at"]))
+        end = min(now, datetime.fromisoformat(row["ended_at"])) if row["ended_at"] else now
+        if end <= start:
+            continue
+        seconds = (end - start).total_seconds()
+        total += seconds
+        for counts, field in ((identities, identity), (channels, "channel")):
+            name = clean(row[field])
+            if name and name not in ("Unknown", "-"):
+                counts[name] = counts.get(name, 0) + seconds
+        changes[start] = changes.get(start, 0) + 1
+        changes[end] = changes.get(end, 0) - 1
+    active = peak = 0
+    for moment in sorted(changes):
+        active += changes[moment]
+        peak = max(peak, active)
+    return {
+        "top_identity": max(sorted(identities), key=identities.get, default=None),
+        "top_channel": max(sorted(channels), key=channels.get, default=None),
+        "watch_seconds": int(total),
+        "peak_viewers": peak,
+    }
+
+
 def read_recent_values():
     fields = ("username", "user_agent", "channel", "stream", "provider", "client_ip")
     values = {}
@@ -496,7 +613,6 @@ def read_recent_values():
                 WHERE {field} IS NOT NULL AND trim({field}) <> ''
                 GROUP BY {field}
                 ORDER BY MAX(started_at) DESC
-                LIMIT 50
             """).fetchall()
             values[field] = [row["value"] for row in rows]
     return values
@@ -550,8 +666,38 @@ def page_html():
   tbody .empty{padding:12px}
   .device{max-width:none}
 }
-</style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg?v=__ICON_VERSION__" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><div class=head-actions><details class=settings><summary>Settings</summary><label><input type=checkbox id=device-only>Show device only</label><div id=pushover-settings><label><input type=checkbox id=playback-alerts disabled>Enable playback alerts</label><button type=button class=secondary id=test-pushover disabled>Send test notification</button><div class=foot id=pushover-status role=status></div></div></details>__SESSIONS_BADGE__</div></div>
-<form id=filters><input name=username list=recent-username autocomplete=off placeholder=Username aria-label=Username><datalist id=recent-username></datalist><input name=user_agent list=recent-user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><datalist id=recent-user_agent></datalist><input name=channel list=recent-channel autocomplete=off placeholder=Channel aria-label=Channel><datalist id=recent-channel></datalist><input name=stream list=recent-stream autocomplete=off placeholder=Stream aria-label=Stream><datalist id=recent-stream></datalist><input name=provider list=recent-provider autocomplete=off placeholder=Provider aria-label=Provider><datalist id=recent-provider></datalist><input name=client_ip list=recent-client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><datalist id=recent-client_ip></datalist><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active selected>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
+  .filter-field{display:flex;min-width:0;position:relative}
+  .filter-field input{flex:1;width:100%;min-width:0;border-radius:8px 0 0 8px}
+  .filter-picker{flex:none}
+  .filter-picker summary{display:grid;place-items:center;height:100%;min-width:42px;cursor:pointer;
+    list-style:none;border:1px solid var(--line);border-left:0;border-radius:0 8px 8px 0;background:#0e151d}
+  .filter-picker summary::-webkit-details-marker{display:none}
+  .filter-options{display:grid;gap:2px;position:absolute;inset-inline:0;top:100%;z-index:3;
+    max-height:240px;overflow:auto;padding:6px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+  .filter-options button{width:100%;text-align:left;overflow-wrap:anywhere;background:#0e151d}
+  .dashboard-stats{flex:1;min-width:0;width:100%}
+  .stats-range{display:flex;align-items:center;gap:8px;color:var(--muted);font-size:13px}
+  .stats-range select{padding:4px 8px}
+  .dashboard-stats dl{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:6px 0 0}
+  .dashboard-stats dl div{padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+  .dashboard-stats dt{font-size:12px;color:var(--muted)}
+  .dashboard-stats dd{margin:2px 0 0;font-weight:600;overflow-wrap:anywhere}
+  .program-details summary{cursor:pointer}
+  .program-details p{margin:4px 0;white-space:pre-line}
+  #alert-users{width:100%;max-width:240px}
+  @media(max-width:700px){.dashboard-stats dl{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style></head><body><main class=wrap><div class=head><div class=brand><img class=logo src="/icon.svg?v=__ICON_VERSION__" alt="Sessionarr logo"><div class=brand-copy><h1>Sessionarr</h1><div class=sub>Dispatcharr Connection History</div></div></div><section class=dashboard-stats aria-label="Viewing statistics">
+<label class=stats-range>Activity <select id=stats-period><option value=today>Today</option><option value=7 selected>Last 7 days</option><option value=30>Last 30 days</option></select></label>
+<dl><div><dt id=stats-identity-label>Most active user</dt><dd id=stats-identity>—</dd></div>
+<div><dt>Most popular channel</dt><dd id=stats-channel>—</dd></div>
+<div><dt>Total watch time</dt><dd id=stats-watch>—</dd></div>
+<div><dt>Peak concurrent viewers</dt><dd id=stats-peak>—</dd></div></dl>
+</section><div class=head-actions><details class=settings><summary>Settings</summary><label><input type=checkbox id=device-only>Show device only</label><div id=pushover-settings><label><input type=checkbox id=playback-alerts disabled>Enable playback alerts</label>
+<label for=alert-audience>Notify for</label><select id=alert-audience disabled><option value=all>All users</option><option value=selected>Selected users</option></select>
+<label id=alert-users-label for=alert-users hidden>Users</label><select id=alert-users multiple size=4 hidden></select>
+<label><input type=checkbox id=alert-logo disabled>Include channel logo</label>
+<button type=button class=secondary id=save-pushover disabled>Save alert settings</button><button type=button class=secondary id=test-pushover disabled>Send test notification</button><div class=foot id=pushover-status role=status></div></div></details>__SESSIONS_BADGE__</div></div>
+<form id=filters><div class=filter-field><input name=username autocomplete=off placeholder=Username aria-label=Username><details class=filter-picker><summary aria-label="Browse username values" title="Browse choices">▾</summary><div class=filter-options id=recent-username>Loading…</div></details></div><div class=filter-field><input name=user_agent autocomplete=off placeholder='Device / user agent' aria-label='Device / user agent'><details class=filter-picker><summary aria-label="Browse device / user agent values" title="Browse choices">▾</summary><div class=filter-options id=recent-user_agent>Loading…</div></details></div><div class=filter-field><input name=channel autocomplete=off placeholder=Channel aria-label=Channel><details class=filter-picker><summary aria-label="Browse channel values" title="Browse choices">▾</summary><div class=filter-options id=recent-channel>Loading…</div></details></div><div class=filter-field><input name=stream autocomplete=off placeholder=Stream aria-label=Stream><details class=filter-picker><summary aria-label="Browse stream values" title="Browse choices">▾</summary><div class=filter-options id=recent-stream>Loading…</div></details></div><div class=filter-field><input name=provider autocomplete=off placeholder=Provider aria-label=Provider><details class=filter-picker><summary aria-label="Browse provider values" title="Browse choices">▾</summary><div class=filter-options id=recent-provider>Loading…</div></details></div><div class=filter-field><input name=client_ip autocomplete=off placeholder='Client IP' aria-label='Client IP'><details class=filter-picker><summary aria-label="Browse client ip values" title="Browse choices">▾</summary><div class=filter-options id=recent-client_ip>Loading…</div></details></div><select name=status aria-label='Session status'><option value=''>All sessions</option><option value=active selected>Active</option><option value=ended>Ended</option></select><button type=submit>Search</button><button type=button class=secondary id=clear>Clear</button></form>
 <div class=tablewrap><table role=table><thead role=rowgroup><tr role=row><th aria-sort=none><button class=sort type=button data-sort=status>Status <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=username><span id=device-heading>User / device</span> <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=channel>Channel / program / stream <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=duration>Duration <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=provider>Provider / profile <span class=sort-mark></span></button></th><th aria-sort=none><button class=sort type=button data-sort=client_ip>IP <span class=sort-mark></span></button></th><th aria-sort=descending><button class=sort type=button data-sort=started_at>Started <span class=sort-mark>▼</span></button></th><th aria-sort=none><button class=sort type=button data-sort=ended_at>Ended <span class=sort-mark></span></button></th></tr></thead><tbody id=rows role=rowgroup><tr role=row><td role=cell colspan=8 class=empty>Loading…</td></tr></tbody></table></div><div class=foot id=live-sync role=status></div><div class=foot> Active sessions always appear. Completed sessions shorter than <span id=min-watch>60</span> seconds are hidden (raw webhook events remain stored). The latest 500 matching sessions are shown by default.</div></main>
 <script>
 const form=document.querySelector('#filters');
@@ -566,12 +712,34 @@ deviceOnly.addEventListener('change',()=>{
   try { localStorage.setItem(deviceOnlyPreference,String(deviceOnly.checked)); } catch {}
   updateDeviceColumn();
 });
+const audience=document.querySelector('#alert-audience');
+const alertUsers=document.querySelector('#alert-users');
+const alertLogo=document.querySelector('#alert-logo');
+const savePushover=document.querySelector('#save-pushover');
+function showAlertUsers(){
+  const visible=audience.value==='selected';
+  alertUsers.hidden=!visible;
+  document.querySelector('#alert-users-label').hidden=!visible;
+}
+audience.addEventListener('change',showAlertUsers);
 const playbackAlerts=document.querySelector('#playback-alerts');
 const testPushover=document.querySelector('#test-pushover');
 const pushoverStatus=document.querySelector('#pushover-status');
 let notificationSettings;
 function renderNotificationSettings(){
   playbackAlerts.checked=notificationSettings.playback_enabled;
+  const selected=notificationSettings.selected_users;
+  audience.value=selected===null?'all':'selected';
+  alertUsers.replaceChildren(...[...new Set([...notificationSettings.available_users,...(selected||[])])].map(user=>{
+    const option=document.createElement('option');
+    option.textContent=user;
+    option.value=user;
+    option.selected=selected?.includes(user)||false;
+    return option;
+  }));
+  alertLogo.checked=notificationSettings.include_logo;
+  audience.disabled=alertUsers.disabled=alertLogo.disabled=savePushover.disabled=!notificationSettings.configured;
+  showAlertUsers();
   playbackAlerts.disabled=!(notificationSettings.configured&&notificationSettings.live_sync_enabled);
   testPushover.disabled=!notificationSettings.configured;
   pushoverStatus.textContent=!notificationSettings.configured?'Set Pushover credentials in Portainer.':
@@ -586,12 +754,16 @@ async function loadNotificationSettings(){
     renderNotificationSettings();
   } catch { pushoverStatus.textContent='Unable to load notification settings.'; }
 }
-playbackAlerts.addEventListener('change',async()=>{
-  playbackAlerts.disabled=true;
+savePushover.addEventListener('click',async()=>{
+  savePushover.disabled=true;
   try {
     const response=await fetch('/api/notifications',{
       method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({playback_enabled:playbackAlerts.checked})
+      body:JSON.stringify({
+        playback_enabled:playbackAlerts.checked,
+        selected_users:audience.value==='selected'?[...alertUsers.selectedOptions].map(option=>option.value):null,
+        include_logo:alertLogo.checked
+      })
     });
     if(!response.ok)throw Error();
     notificationSettings=await response.json();
@@ -623,16 +795,90 @@ function duration(x){const total=seconds(x);if(total===null)return '—';return 
 function esc(value){return String(value||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function sortValue(x,key){if(key==='username'&&deviceOnly.checked)key='user_agent';if(key==='status')return x.ended_at?1:0;if(key==='duration')return seconds(x);if(key==='started_at')return x.started_at?Date.parse(x.started_at):null;if(key==='ended_at')return x.ended_at?Date.parse(x.ended_at):null;return String(x[key]||'').toLocaleLowerCase()}
 function sortedRows(){return [...sessions].sort((a,b)=>{const av=sortValue(a,sortKey),bv=sortValue(b,sortKey);if(av===null&&bv===null)return 0;if(av===null)return 1;if(bv===null)return -1;if(av<bv)return -1*sortDirection;if(av>bv)return sortDirection;return 0})}
-function render(){const body=document.querySelector('#rows');const rows=sortedRows();document.querySelector('#count').textContent=rows.length+' session'+(rows.length===1?'':'s');for(const button of document.querySelectorAll('button[data-sort]')){const active=button.dataset.sort===sortKey;button.parentElement.setAttribute('aria-sort',active?(sortDirection===1?'ascending':'descending'):'none');button.querySelector('.sort-mark').textContent=active?(sortDirection===1?'▲':'▼'):'↕'}if(!rows.length){body.innerHTML='<tr role=row><td role=cell colspan=8 class=empty>No matching sessions yet</td></tr>';return}body.innerHTML=rows.map(x=>'<tr role=row><td role=cell class="'+(x.ended_at?'ended':'state')+'">'+(x.ended_at?'Ended':'Active')+'</td><td role=cell data-full>'+(deviceOnly.checked?esc(x.user_agent):esc(x.username)+'<div class=device>'+esc(x.user_agent)+'</div>')+'</td><td role=cell data-full>'+esc(x.channel)+(x.program_title?'<div>'+esc(x.program_title)+'</div>':'')+'<div class=device>'+esc(x.stream)+'</div></td><td role=cell data-label="Duration">'+duration(x)+'</td><td role=cell data-label="Provider / profile">'+esc(x.provider)+'<div class=device>'+esc(x.profile)+'</div></td><td role=cell data-label="IP">'+esc(x.client_ip)+'</td><td role=cell data-label="Started">'+esc(date(x.started_at))+'</td><td role=cell data-label="Ended">'+esc(date(x.ended_at)||'—')+'</td></tr>').join('')}
+function renderProgram(row){
+  const title=row.program_title?.trim();
+  const parts=[title?.toLowerCase()!==row.channel?.trim().toLowerCase()?title:null,row.program_subtitle];
+  const label=parts.filter(Boolean).map(esc).join(' · ');
+  if(row.program_description){
+    return '<details class=program-details><summary>'+(label||'Program details')+'</summary><p>'+esc(row.program_description)+'</p></details>';
+  }
+  return label?'<div>'+label+'</div>':'';
+}
+const statsPeriod=document.querySelector('#stats-period');
+let statsRequest=0;
+async function loadDashboardStats(){
+  const request=++statsRequest;
+  const device=deviceOnly.checked;
+  document.querySelector('#stats-identity-label').textContent=device?'Most active device':'Most active user';
+  document.querySelector('#stats-identity').textContent='—';
+  const midnight=new Date();
+  midnight.setHours(0,0,0,0);
+  const query=new URLSearchParams({period:statsPeriod.value,since:midnight.toISOString(),device:device?'1':'0'});
+  try {
+    const response=await fetch('/api/dashboard-stats?'+query);
+    if(!response.ok)throw Error();
+    const stats=await response.json();
+    if(request!==statsRequest)return;
+    document.querySelector('#stats-identity').textContent=stats.top_identity||'—';
+    document.querySelector('#stats-channel').textContent=stats.top_channel||'—';
+    const minutes=Math.floor(stats.watch_seconds/60);
+    document.querySelector('#stats-watch').textContent=Math.floor(minutes/60)+'h '+(minutes%60)+'m';
+    document.querySelector('#stats-peak').textContent=stats.peak_viewers;
+  } catch {
+    if(request===statsRequest){
+      for(const id of ['stats-channel','stats-watch','stats-peak'])document.querySelector('#'+id).textContent='—';
+    }
+  }
+}
+statsPeriod.addEventListener('change',loadDashboardStats);
+deviceOnly.addEventListener('change',loadDashboardStats);
+function render(){const body=document.querySelector('#rows');const rows=sortedRows();document.querySelector('#count').textContent=rows.length+' session'+(rows.length===1?'':'s');for(const button of document.querySelectorAll('button[data-sort]')){const active=button.dataset.sort===sortKey;button.parentElement.setAttribute('aria-sort',active?(sortDirection===1?'ascending':'descending'):'none');button.querySelector('.sort-mark').textContent=active?(sortDirection===1?'▲':'▼'):'↕'}if(!rows.length){body.innerHTML='<tr role=row><td role=cell colspan=8 class=empty>No matching sessions yet</td></tr>';return}body.innerHTML=rows.map(x=>'<tr role=row><td role=cell class="'+(x.ended_at?'ended':'state')+'">'+(x.ended_at?'Ended':'Active')+'</td><td role=cell data-full>'+(deviceOnly.checked?esc(x.user_agent):esc(x.username)+'<div class=device>'+esc(x.user_agent)+'</div>')+'</td><td role=cell data-full>'+esc(x.channel)+renderProgram(x)+'<div class=device>'+esc(x.stream)+'</div></td><td role=cell data-label="Duration">'+duration(x)+'</td><td role=cell data-label="Provider / profile">'+esc(x.provider)+'<div class=device>'+esc(x.profile)+'</div></td><td role=cell data-label="IP">'+esc(x.client_ip)+'</td><td role=cell data-label="Started">'+esc(date(x.started_at))+'</td><td role=cell data-label="Ended">'+esc(date(x.ended_at)||'—')+'</td></tr>').join('')}
 async function load(){try{const query=new URLSearchParams(new FormData(form));const response=await fetch('/api/connections?'+query);if(!response.ok)throw new Error('Request failed');sessions=await response.json();render()}catch(error){document.querySelector('#count').textContent='Unable to load';document.querySelector('#rows').innerHTML='<tr role=row><td role=cell colspan=8 class=empty>Could not load sessions. Please refresh and try again.</td></tr>'}}
-async function loadSuggestions(){try{const response=await fetch('/api/suggestions');if(!response.ok)return;const values=await response.json();for(const field of ['username','user_agent','channel','stream','provider','client_ip']){const list=document.querySelector('#recent-'+field);list.replaceChildren(...(values[field]||[]).map(value=>{const option=document.createElement('option');option.value=value;return option}))}}catch(error){}}
+const pickers=[...form.querySelectorAll('.filter-picker')];
+for(const picker of pickers){
+  picker.addEventListener('toggle',async()=>{
+    if(!picker.open)return;
+    for(const other of pickers){if(other!==picker)other.open=false}
+    const input=picker.parentElement.querySelector('input');
+    const list=picker.querySelector('.filter-options');
+    list.textContent='Loading…';
+    try {
+      const response=await fetch('/api/suggestions');
+      if(!response.ok)throw Error();
+      const values=(await response.json())[input.name]||[];
+      if(!picker.open)return;
+      list.replaceChildren(...['',...values].map(value=>{
+        const option=document.createElement('button');
+        option.type='button';
+        option.textContent=value||'Any';
+        option.addEventListener('click',()=>{
+          input.value=value;
+          picker.open=false;
+          input.focus();
+          load();
+        });
+        return option;
+      }));
+    } catch { list.textContent='Unable to load choices.'; }
+  });
+}
+document.addEventListener('click',event=>{
+  for(const picker of pickers){if(!picker.contains(event.target))picker.open=false}
+});
+form.addEventListener('keydown',event=>{
+  const picker=event.target.closest('.filter-picker');
+  if(event.key==='Escape'&&picker?.open){
+    picker.open=false;
+    picker.querySelector('summary').focus();
+  }
+});
 document.querySelectorAll('button[data-sort]').forEach(button=>button.addEventListener('click',()=>{const next=button.dataset.sort;if(next===sortKey)sortDirection*=-1;else{sortKey=next;sortDirection=1}render()}));
 form.addEventListener('submit',event=>{event.preventDefault();load()});
 form.elements.status.addEventListener('change',load);
 document.querySelector('#clear').addEventListener('click',()=>{form.reset();load()});
 async function loadSettings(){try{const response=await fetch('/api/stats');if(!response.ok)return;const data=await response.json();document.querySelector('#min-watch').textContent=data.min_watch_seconds??60;const sync=data.live_sync;if(sync?.enabled){const message=sync.last_success_at?'Last live sync '+date(sync.last_success_at):'Waiting for live data';document.querySelector('#live-sync').textContent=sync.failed?'Live sync failed. '+message:message}}catch(error){}}
 if(deviceOnly.checked)updateDeviceColumn();
-loadSettings();loadSuggestions();load();setInterval(()=>{loadSettings();load()},30000);
+loadSettings();loadDashboardStats();load();setInterval(()=>{loadSettings();loadDashboardStats();load()},30000);
 </script></body></html>""".replace("__ICON_VERSION__", icon_version).replace("__SESSIONS_BADGE__", badge, 1)
 
 
@@ -663,6 +909,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, read_recent_values())
         if parsed.path == "/api/notifications":
             return self.send_json(200, read_notification_settings())
+        if parsed.path == "/api/dashboard-stats":
+            return self.send_json(200, read_dashboard_stats(parse_qs(parsed.query)))
         if parsed.path == "/api/stats":
             return self.send_json(200, read_stats())
         if parsed.path == "/":
@@ -679,7 +927,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 1024:
+            if not 0 < length <= 32768:
                 return self.send_json(413, {"error": "invalid payload size"})
             payload = json.loads(self.rfile.read(length))
         except (ValueError, UnicodeDecodeError):
@@ -689,7 +937,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/notifications/test":
             if not PUSHOVER_CONFIGURED:
                 return self.send_json(409, {"error": "Pushover is not configured"})
-            if not send_pushover("Sessionarr test", "Pushover is connected to Sessionarr."):
+            if not send_pushover("Sessionarr Test", "Pushover is connected to Sessionarr."):
                 return self.send_json(502, {"error": "Pushover did not confirm delivery"})
             return self.send_json(200, {"status": "sent"})
         enabled = payload.get("playback_enabled")
@@ -698,7 +946,18 @@ class Handler(BaseHTTPRequestHandler):
         if enabled and not (PUSHOVER_CONFIGURED and DISPATCHARR_URL):
             return self.send_json(409, {"error": "Pushover credentials and live sync are required"})
         with connect_db() as db:
-            db.execute("UPDATE notification_settings SET playback_enabled = ? WHERE id = 1", (enabled,))
+            current = db.execute("SELECT selected_users, include_logo FROM notification_settings WHERE id = 1").fetchone()
+            selected = payload.get("selected_users", json.loads(current[0]) if current[0] is not None else None)
+            include_logo = payload.get("include_logo", bool(current[1]))
+            if (selected is not None and (not isinstance(selected, list)
+                    or any(not isinstance(user, str) or not user.strip() for user in selected))):
+                return self.send_json(400, {"error": "selected_users must be a list of usernames or null"})
+            if not isinstance(include_logo, bool):
+                return self.send_json(400, {"error": "include_logo must be a boolean"})
+            db.execute("""
+                UPDATE notification_settings SET playback_enabled = ?, selected_users = ?, include_logo = ?
+                WHERE id = 1
+            """, (enabled, json.dumps(selected) if selected is not None else None, include_logo))
         return self.send_json(200, read_notification_settings())
 
     def do_POST(self):

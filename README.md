@@ -113,7 +113,7 @@ Set `PUSHOVER_APP_TOKEN` to your Sessionarr application token and
 `PUSHOVER_USER_KEY` to your Pushover user or group key in Portainer, then
 redeploy. In Sessionarr **Settings**, use **Send test notification** and then
 **Enable playback alerts**. Playback alerts start disabled and require
-Dispatcharr live sync. The switch is stored in the same SQLite volume as history.
+Dispatcharr live sync. Use **Notify for** to choose all connections or selected webhook usernames. Unmatched users are skipped in selected mode. **Include channel logo** adds the Dispatcharr logo when available. Click **Save alert settings** to apply your choices. Settings are stored in the history volume.
 
 A connection still active when it reaches `MIN_WATCH_SECONDS` is eligible for
 one alert, including the channel, program title when available, and device.
@@ -131,6 +131,17 @@ during polling. `program_title` is `null` when no matching listing was captured.
 This includes existing history and connections that end before the first poll.
 If the Dispatcharr version lacks the endpoint or the guide has a gap, live
 sessions and webhook history remain available.
+
+The API also exposes `program_subtitle` and `program_description` when the
+guide provides them. Expand the program in the dashboard to read its description.
+
+## Dashboard viewing statistics
+
+The four panels default to the last seven days. Choose Today or Last 30 days
+to change the window. Rankings use time watched within that window. Watch time
+sums concurrent connections, and peak viewers counts simultaneous connections.
+The dashboard uses the browser's local midnight for Today. Device-only mode
+ranks devices in place of users. The table filters do not affect the panels.
 
 ## Minimum watch duration
 

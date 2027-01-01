@@ -44,11 +44,11 @@ The Homepage icon is served at `https://<APP_HOST>/icon.svg` (also available at 
             - field: streams_today
               label: Today
               format: number
-            - field: streams_this_week
-              label: This week
+            - field: streams_last_7_days
+              label: Last 7 days
               format: number
-            - field: streams_this_month
-              label: This month
+            - field: streams_last_30_days
+              label: Last 30 days
               format: number
 ```
 
@@ -165,7 +165,7 @@ threshold is lowered.
 
 Connects open one session per supplied client ID. A repeated connect is stored as a raw event and does not open another session. Disconnects use the client ID when available. When either side lacks an ID, Sessionarr falls back to the newest open session with the same username and user agent. If a disconnect has no matching open session, the raw event is still kept and marked as unmatched. Every webhook body is retained in the database for later inspection. Timestamps are receiver arrival times in UTC because the payload templates do not include event timestamps.
 
-The history page supports substring filters for username, user agent, channel, stream, provider, and IP, plus active/ended status. It refreshes every 30 seconds. The JSON API is available at `/api/connections` with the same filters. Summary counts for active streams and sessions started today, this week, and this month are available at `/api/stats`; calendar periods use UTC.
+The history page supports substring filters for username, user agent, channel, stream, provider, and IP, plus active/ended status. It refreshes every 30 seconds. The JSON API is available at `/api/connections` with the same filters. Summary counts for active streams and sessions started today, this week, and this month are available at `/api/stats`; calendar periods use UTC. The rolling counts cover the preceding 7 and 30 days and use the same session eligibility rules.
 
 ## Payload expectations
 

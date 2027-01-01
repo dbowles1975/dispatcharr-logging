@@ -533,6 +533,13 @@ def read_stats():
             f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {history_sql}",
             (month.isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
         ).fetchone()[0]
+        last_7_days, last_30_days = (
+            db.execute(
+                f"SELECT COUNT(*) FROM sessions WHERE started_at >= ? AND {history_sql}",
+                ((now - timedelta(days=days)).isoformat(timespec="seconds"), MIN_WATCH_SECONDS),
+            ).fetchone()[0]
+            for days in (7, 30)
+        )
     live_rows, synced_at, failed = live_snapshot
     return {
         "active_streams": (len(live_rows) if synced_at else None) if DISPATCHARR_URL else active,
@@ -544,6 +551,8 @@ def read_stats():
         "streams_today": today_count,
         "streams_this_week": week_count,
         "streams_this_month": month_count,
+        "streams_last_7_days": last_7_days,
+        "streams_last_30_days": last_30_days,
         "timezone": "UTC",
         "min_watch_seconds": MIN_WATCH_SECONDS,
     }

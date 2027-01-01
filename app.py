@@ -249,6 +249,26 @@ def read_channel_logo(logo_id):
     return None
 
 
+def find_playback_logo(row):
+    attachment = read_channel_logo(row.get("logo_id"))
+    if attachment:
+        return attachment
+    channel_id = row["channel_id"]
+    try:
+        channels = fetch_dispatcharr_json("/api/channels/channels/by-uuids/", {"uuids": [channel_id]})
+        for channel in channels:
+            if channel.get("uuid") == channel_id:
+                logo_id = channel.get("effective_logo_id") or channel.get("logo_id")
+                if logo_id != row.get("logo_id"):
+                    attachment = read_channel_logo(logo_id)
+                break
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    if not attachment:
+        print("Dispatcharr playback logo unavailable; sending text alert", flush=True)
+    return attachment
+
+
 def send_playback_alerts():
     if not PUSHOVER_CONFIGURED or not DISPATCHARR_URL:
         return
@@ -290,7 +310,7 @@ def send_playback_alerts():
             lines.append(f"Program: {program[:300]}")
         if row["user_agent"]:
             lines.append(f"Device: {row['user_agent'][:250]}")
-        attachment = read_channel_logo(row.get("logo_id")) if settings["include_logo"] else None
+        attachment = find_playback_logo(row) if settings["include_logo"] else None
         message = "\n".join(lines)
         sent = (send_pushover("Sessionarr Playback", message, attachment)
                 if attachment else send_pushover("Sessionarr Playback", message))
